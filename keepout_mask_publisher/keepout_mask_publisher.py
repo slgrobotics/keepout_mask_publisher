@@ -1,9 +1,10 @@
 """Update a Nav2 keep-in mask from a YAML polygon using Vector Object Server.
 
-Run with the robot's SLAM and localization stack sourced and running:
+Run with the robot's SLAM and localization stack sourced and running, then start publisher - for example, with:
 
-    ros2 launch keepout_mask_publisher keepout_mask_publisher.launch.py \
-        polygon_file:=/absolute/path/to/polygon.yaml
+    ros2 launch keepout_mask_publisher keepout_mask_publisher.launch.py use_sim_time:=true \
+          polygon_file:=$HOME/robot_ws/src/articubot_one/robots/dragger/config/keepout_test_patrol_world.yaml
+
 
 The server publishes keepout_filter_mask when the map and coordinates are ready.
 """

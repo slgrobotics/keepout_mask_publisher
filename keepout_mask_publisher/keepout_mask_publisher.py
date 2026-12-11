@@ -1,4 +1,4 @@
-"""Update a Nav2 keep-in mask from a YAML polygon using Vector Object Server.
+"""Update a Nav2 keepout mask from YAML zones rasterized by Vector Object Server.
 
 Run with the robot's SLAM and localization stack sourced and running, then start publisher - for example, with:
 
@@ -6,11 +6,13 @@ Run with the robot's SLAM and localization stack sourced and running, then start
           polygon_file:=$HOME/robot_ws/src/articubot_one/robots/dragger/config/keepout_test_patrol_world.yaml
 
 
-The server publishes keepout_filter_mask when the map and coordinates are ready.
+The node publishes keepout_filter_mask when the map and coordinates are ready.
 """
 
+from array import array
 from contextlib import suppress
-from math import isfinite
+from dataclasses import dataclass
+from math import floor, isfinite
 from pathlib import Path
 from time import monotonic
 from uuid import NAMESPACE_URL, uuid5
@@ -19,6 +21,7 @@ from geometry_msgs.msg import Point, Point32, PointStamped, TransformStamped
 from nav2_msgs.msg import CircleObject, PolygonObject
 from nav2_msgs.srv import AddShapes
 from nav_msgs.msg import OccupancyGrid, Odometry
+import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
@@ -32,11 +35,51 @@ import yaml
 
 
 def shape_id(name):
-    return UUID(uuid=list(uuid5(NAMESPACE_URL, f'articubot_one/keepout/{name}').bytes))
+    return UUID(uuid=list(uuid5(NAMESPACE_URL, f'keepout_mask_publisher/{name}').bytes))
 
 
 def transform_point(point, transform):
     return do_transform_point(PointStamped(point=point), transform).point
+
+
+@dataclass(frozen=True)
+class Zone:
+    name: str
+    description: str
+    shape: str
+    opacity: int
+    points: tuple[tuple[float, float], ...]
+    radius_m: float = 0.0
+
+
+def read_zone(raw, mode):
+    name = raw['name']
+    description = raw['description']
+    if any(not isinstance(value, str) or not value.strip() for value in (name, description)):
+        raise ValueError('Every zone needs a nonempty name and description')
+    shape = raw['shape']
+    opacity = raw['opacity']
+    if type(opacity) is not int or not 0 <= opacity <= 100:
+        raise ValueError(f'{name}: opacity must be an integer from 0 to 100')
+    if shape == 'circle':
+        radius = float(raw['radius_m'])
+        if not isfinite(radius) or radius <= 0:
+            raise ValueError(f'{name}: radius_m must be finite and positive')
+        points = [raw['center']]
+    elif shape == 'polygon':
+        radius = 0.0
+        points = raw['vertices']
+    else:
+        raise ValueError(f'{name}: shape must be polygon or circle')
+    keys = ('latitude', 'longitude') if mode == 'gps' else ('x', 'y')
+    coordinates = tuple(tuple(float(point[key]) for key in keys) for point in points)
+    if not all(isfinite(value) for point in coordinates for value in point):
+        raise ValueError(f'{name}: coordinates must be finite')
+    if mode == 'gps' and any(abs(lat) > 90 or abs(lon) > 180 for lat, lon in coordinates):
+        raise ValueError(f'{name}: invalid latitude or longitude')
+    if shape == 'polygon' and len(set(coordinates)) < 3:
+        raise ValueError(f'{name}: a polygon needs three distinct vertices')
+    return Zone(name, description, shape, opacity, coordinates, radius)
 
 
 class KeepoutMaskPublisher(Node):
@@ -44,7 +87,7 @@ class KeepoutMaskPublisher(Node):
         super().__init__('keepout_mask_publisher')
         filename = self.declare_parameter('polygon_file', '').value
         if not filename:
-            raise ValueError('polygon_file must name a keep-in polygon YAML file')
+            raise ValueError('polygon_file must name a keepout zone YAML file')
         path = Path(filename).expanduser()
         config = yaml.safe_load(path.read_text())
         settings = config.get('keepout_mask_publisher', {})
@@ -64,19 +107,15 @@ class KeepoutMaskPublisher(Node):
         if not isfinite(self.padding) or self.padding < 1.0:
             raise ValueError('mask_padding_m must be finite and at least 1 m')
 
-        keys = ('x', 'y') if self.mode == 'xy' else ('latitude', 'longitude')
-        self.vertices = [
-            tuple(float(vertex[key]) for key in keys)
-            for vertex in config['keep_in_polygon']['vertices']
-        ]
-        if len(set(self.vertices)) < 3 or not all(
-            isfinite(value) for vertex in self.vertices for value in vertex
-        ):
-            raise ValueError('keep_in_polygon requires at least three distinct finite vertices')
-        if self.mode == 'gps' and any(
-            abs(lat) > 90 or abs(lon) > 180 for lat, lon in self.vertices
-        ):
-            raise ValueError('keep_in_polygon contains an invalid latitude or longitude')
+        self.keep_in = read_zone(config['keep_in_zone'], self.mode)
+        keep_out_zones = config.get('keep_out_zones', [])
+        if not isinstance(keep_out_zones, list):
+            raise ValueError('keep_out_zones must be a list')
+        self.keep_out = [read_zone(zone, self.mode) for zone in keep_out_zones]
+        self.zones = [self.keep_in, *self.keep_out]
+        if len({zone.name for zone in self.zones}) != len(self.zones):
+            raise ValueError('Zone names must be unique')
+        self.points = [point for zone in self.zones for point in zone.points]
 
         self.elevation = float(config.get('world_origin', {}).get('elevation_m', 0.0))
         if not isfinite(self.elevation):
@@ -85,13 +124,16 @@ class KeepoutMaskPublisher(Node):
         self.map_bounds = None
         self.gps_frame = None
         self.pending = []
-        self.pending_client = None
+        self.pending_clients = []
+        self.rasters = None
+        self.rasters_accepted = False
+        self.raster_token = 0
         self.deadline = 0.0
         self.reported_success = False
 
         self.get_logger().info(
             f'polygon_file={path}, world={config.get("world")}, coordinate_mode={self.mode}, '
-            f'vertex_fields={keys}, vertices={self.vertices}, update_rate_hz={rate}, '
+            f'zones={self.zones}, update_rate_hz={rate}, '
             f'map_frame={self.map_frame}, mask_padding_m={self.padding}, '
             f'from_ll_frame={self.from_ll_frame or "from odometry/gps"}, '
             f'elevation_m={self.elevation}, use_sim_time={self.get_parameter("use_sim_time").value}'
@@ -101,7 +143,16 @@ class KeepoutMaskPublisher(Node):
             OccupancyGrid, 'map', self.on_map,
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
-        self.vector_client = self.create_client(AddShapes, 'keepout_vector_object_server/add_shapes')
+        mask_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.mask_publisher = self.create_publisher(OccupancyGrid, 'keepout_filter_mask', mask_qos)
+        self.vector_clients = []
+        for layer in ('keep_in', 'keep_out'):
+            self.vector_clients.append(
+                self.create_client(AddShapes, f'{layer}_vector_object_server/add_shapes'))
+            self.create_subscription(
+                OccupancyGrid, f'{layer}_zone_raster',
+                lambda msg, layer=layer: self.on_raster(layer, msg), mask_qos)
+
         if self.mode == 'gps':
             self.geo_client = self.create_client(FromLL, '/fromLL')
             self.tf = Buffer(node=self)
@@ -132,20 +183,21 @@ class KeepoutMaskPublisher(Node):
         self.gps_frame = msg.header.frame_id
 
     def update(self):
-        if self.pending:
+        if self.pending or self.rasters is not None:
             if monotonic() >= self.deadline:
                 pending, self.pending = self.pending, []
-                for future in pending:
-                    self.pending_client.remove_pending_request(future)
+                self.rasters = None
+                for client, future in zip(self.pending_clients, pending):
+                    client.remove_pending_request(future)
                     future.cancel()
-                self.get_logger().warning('Keepout service request timed out', throttle_duration_sec=5)
+                self.get_logger().warning('Keepout service or raster response timed out', throttle_duration_sec=5)
             return
-        if self.map_bounds is None or not self.vector_client.service_is_ready():
+        if self.map_bounds is None or not all(client.service_is_ready() for client in self.vector_clients):
             self.get_logger().info(
-                'Waiting for SLAM map and Vector Object Server', throttle_duration_sec=5)
+                'Waiting for map and Vector Object Servers', throttle_duration_sec=5)
             return
         if self.mode == 'xy':
-            self.send_shapes([Point32(x=x, y=y) for x, y in self.vertices])
+            self.send_shapes([Point32(x=x, y=y) for x, y in self.points])
             return
 
         source_frame = self.from_ll_frame or self.gps_frame
@@ -153,19 +205,31 @@ class KeepoutMaskPublisher(Node):
             self.get_logger().info('Waiting for /fromLL and its output frame', throttle_duration_sec=5)
             return
         requests = []
-        for lat, lon in self.vertices:
+        for lat, lon in self.points:
             request = FromLL.Request()
             request.ll_point.latitude = lat
             request.ll_point.longitude = lon
             request.ll_point.altitude = self.elevation
             requests.append(request)
-        self.start_requests(
-            self.geo_client, requests, lambda results: self.on_converted(results, source_frame))
+        self.convert_points(requests, source_frame, [])
 
-    def start_requests(self, client, requests, complete):
-        self.pending_client = client
+    def convert_points(self, requests, source_frame, results):
+        # Limit requests in flight so large polygons fit the /fromLL service queue.
+        batch, remaining = requests[:4], requests[4:]
+
+        def on_batch(batch_results):
+            results.extend(batch_results)
+            if remaining:
+                self.convert_points(remaining, source_frame, results)
+            else:
+                self.on_converted(results, source_frame)
+
+        self.start_requests([(self.geo_client, request) for request in batch], on_batch)
+
+    def start_requests(self, requests, complete):
+        self.pending_clients = [client for client, _ in requests]
         self.deadline = monotonic() + 3.0
-        batch = [client.call_async(request) for request in requests]
+        batch = [client.call_async(request) for client, request in requests]
         self.pending = batch
 
         def on_result(_future):
@@ -187,38 +251,107 @@ class KeepoutMaskPublisher(Node):
         if source_frame != self.map_frame:
             transform = self.tf.lookup_transform(self.map_frame, source_frame, Time())
             points = [transform_point(point, transform) for point in points]
-        if len({(point.x, point.y) for point in points}) < 3 or not all(
-            isfinite(point.x) and isfinite(point.y) for point in points
-        ):
-            raise ValueError('/fromLL returned invalid or collapsed polygon coordinates')
+        if any(not isfinite(point.x) or not isfinite(point.y) for point in points):
+            raise ValueError('/fromLL returned nonfinite coordinates')
         self.send_shapes([Point32(x=point.x, y=point.y) for point in points])
 
     def send_shapes(self, points):
         if self.map_bounds is None:
             return
-        interior = PolygonObject(uuid=shape_id('interior'), points=points, closed=True, value=-1)
-        interior.header.frame_id = self.map_frame
-        bounds = self.map_bounds + points
+        layers = [AddShapes.Request(), AddShapes.Request()]
+        bounds = [(point.x, point.y) for point in self.map_bounds]
+        offset = 0
+        for index, zone in enumerate(self.zones):
+            zone_points = points[offset:offset + len(zone.points)]
+            offset += len(zone_points)
+            if zone.shape == 'polygon' and len({(p.x, p.y) for p in zone_points}) < 3:
+                raise ValueError(f'{zone.name}: projected polygon collapsed')
+            layer = layers[0 if index == 0 else 1]
+            value = 100 if index == 0 else zone.opacity
+            if value == 0:
+                continue
+            uid = shape_id(f'zone/{zone.name}')
+            if zone.shape == 'circle':
+                center = zone_points[0]
+                radius = zone.radius_m
+                shape = CircleObject(uuid=uid, center=center, radius=radius, fill=True, value=value)
+                layer.circles.append(shape)
+                bounds.extend([
+                    (center.x - radius, center.y - radius),
+                    (center.x + radius, center.y + radius),
+                ])
+            else:
+                shape = PolygonObject(uuid=uid, points=zone_points, closed=True, value=value)
+                layer.polygons.append(shape)
+                bounds.extend((point.x, point.y) for point in zone_points)
+            shape.header.frame_id = self.map_frame
+
+        # Identical corner markers give both rasters the same grid. Mark the
+        # current batch in the lower corner so a late raster cannot be paired
+        # with a newer one. The marker is outside every configured shape.
+        self.raster_token = self.raster_token % 99 + 1
         extent = [
-            (min(p.x for p in bounds) - self.padding, min(p.y for p in bounds) - self.padding),
-            (max(p.x for p in bounds) + self.padding, max(p.y for p in bounds) + self.padding),
+            (min(x for x, _ in bounds) - self.padding, min(y for _, y in bounds) - self.padding),
+            (max(x for x, _ in bounds) + self.padding, max(y for _, y in bounds) + self.padding),
         ]
-        # The server sizes its raster to the shapes. Two lethal corner circles
-        # extend the lethal background over the map without overlapping the interior.
-        corners = []
-        for index, (x, y) in enumerate(extent):
-            corner = CircleObject(uuid=shape_id(f'extent-{index}'), center=Point32(x=x, y=y),
-                                  radius=0.1, fill=True, value=100)
-            corner.header.frame_id = self.map_frame
-            corners.append(corner)
-        request = AddShapes.Request(circles=corners, polygons=[interior])
-        self.start_requests(self.vector_client, [request], self.on_rasterized)
+        self.raster_marker = Point32(x=extent[0][0], y=extent[0][1])
+        for layer in layers:
+            for index, (x, y) in enumerate(extent):
+                corner = CircleObject(uuid=shape_id(f'extent/{index}'), center=Point32(x=x, y=y),
+                                      radius=0.1, fill=True,
+                                      value=self.raster_token if index == 0 else -1)
+                corner.header.frame_id = self.map_frame
+                layer.circles.append(corner)
+
+        # Wait for both fresh rasters and both acknowledgements before publishing.
+        self.rasters = {}
+        self.rasters_accepted = False
+        self.start_requests(list(zip(self.vector_clients, layers)), self.on_rasterized)
+
+    def on_raster(self, layer, msg):
+        info = msg.info
+        if self.rasters is None or not info.width or not info.height:
+            return
+        x = floor((self.raster_marker.x - info.origin.position.x) / info.resolution)
+        y = floor((self.raster_marker.y - info.origin.position.y) / info.resolution)
+        if not (0 <= x < info.width and 0 <= y < info.height):
+            return
+        if msg.data[y * info.width + x] != self.raster_token:
+            return
+        self.rasters[layer] = msg
+        self.publish_mask()
 
     def on_rasterized(self, results):
-        if not results[0].success:
-            raise RuntimeError('Vector Object Server rejected the polygon')
+        if not all(result.success for result in results):
+            self.rasters = None
+            raise RuntimeError('Vector Object Server rejected a zone')
+        self.rasters_accepted = True
+        self.publish_mask()
+
+    def publish_mask(self):
+        if not self.rasters_accepted or self.rasters is None or len(self.rasters) != 2:
+            return
+        inside = self.rasters['keep_in']
+        hazards = self.rasters['keep_out']
+        self.rasters = None
+        info = inside.info
+        other = hazards.info
+        if (inside.header.frame_id, info.resolution, info.width, info.height, info.origin) != (
+            hazards.header.frame_id, other.resolution, other.width, other.height, other.origin
+        ):
+            self.get_logger().warning('Keepout zone raster grids do not match', throttle_duration_sec=5)
+            return
+
+        interior = np.frombuffer(inside.data, dtype=np.int8)
+        keepouts = np.frombuffer(hazards.data, dtype=np.int8)
+        keepouts = np.where(interior == self.raster_token, -1, keepouts)
+        exterior_cost = self.keep_in.opacity or -1
+        boundary = np.where(interior == 100, -1, exterior_cost).astype(np.int8)
+        inside.data = array('b', np.maximum(boundary, keepouts).tobytes())
+        inside.header.stamp = self.get_clock().now().to_msg()
+        self.mask_publisher.publish(inside)
         if not self.reported_success:
-            self.get_logger().info('Vector Object Server accepted the keep-in mask')
+            self.get_logger().info('Published keepout mask from configured zones')
             self.reported_success = True
 
 

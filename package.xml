@@ -2,7 +2,7 @@
 <package format="3">
   <name>keepout_mask_publisher</name>
   <version>0.1.0</version>
-  <description>Publish Nav2 keepout masks from Cartesian or GPS keep-in polygons.</description>
+  <description>Publish Nav2 keepout masks from Cartesian or GPS keep-in and keep-out zones.</description>
   <maintainer email="slg@quakemap.com">Sergei Grichine</maintainer>
   <license>Apache-2.0</license>
 
@@ -16,6 +16,7 @@
   <exec_depend>nav2_map_server</exec_depend>
   <exec_depend>nav2_msgs</exec_depend>
   <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>robot_localization</exec_depend>

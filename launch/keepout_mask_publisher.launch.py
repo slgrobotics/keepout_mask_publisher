@@ -1,4 +1,4 @@
-"""Publish a Nav2 keepout mask from a configured keep-in polygon.
+"""Publish a Nav2 keepout mask from configured keep-in and keep-out zones.
 
 Build and source the workspace, then run alongside the robot's map and
 localization stack:
@@ -10,9 +10,9 @@ Pass map_frame:=<frame> if the map uses a frame other than map. Set use_sim_time
 to match the localization stack. The adapter needs the map topic. GPS mode
 also needs /fromLL and the frame reported on odometry/gps.
 
-The launch activates Nav2's Vector Object Server and Costmap Filter Info
-Server. Once the adapter submits the polygon, expect a full OccupancyGrid
-on /keepout_filter_mask with lethal cells outside the polygon. The info
+The launch activates two Nav2 Vector Object Servers and the Costmap Filter
+Info Server. Expect a full OccupancyGrid on /keepout_filter_mask with costs
+outside the keep-in zone and inside each keep-out zone. The info
 server advertises the mask on /keepout_costmap_filter_info for Nav2 costmaps
 configured with KeepoutFilter.
 """
@@ -26,28 +26,29 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 def generate_launch_description():
     use_sim_time = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
-    vector_server = 'keepout_vector_object_server'
+    vector_layers = ('keep_in', 'keep_out')
+    vector_servers = [f'{layer}_vector_object_server' for layer in vector_layers]
     info_server = 'keepout_filter_info_server'
     mask_topic = 'keepout_filter_mask'
     map_frame = LaunchConfiguration('map_frame')
 
     return LaunchDescription([
         DeclareLaunchArgument('use_sim_time', default_value='false'),
-        DeclareLaunchArgument('polygon_file', description='Path to a keep-in polygon YAML file'),
+        DeclareLaunchArgument('polygon_file', description='Path to a keepout zone YAML file'),
         DeclareLaunchArgument('map_frame', default_value='map'),
-        Node(
+        *(Node(
             package='nav2_map_server', executable='vector_object_server',
-            name=vector_server, output='screen',
+            name=server, output='screen',
             parameters=[{
                 'use_sim_time': use_sim_time,
-                'map_topic': mask_topic,
+                'map_topic': f'{layer}_zone_raster',
                 'global_frame_id': map_frame,
                 'enforce_global_frame_id': True,
                 'resolution': 0.05,
-                'default_value': 100,
-                'overlay_type': 0,
+                'default_value': -1,
+                'overlay_type': 1,
             }],
-        ),
+        ) for layer, server in zip(vector_layers, vector_servers)),
         Node(
             package='nav2_map_server', executable='costmap_filter_info_server',
             name=info_server, output='screen',
@@ -64,7 +65,7 @@ def generate_launch_description():
             package='nav2_lifecycle_manager', executable='lifecycle_manager',
             name='keepout_lifecycle_manager', output='screen',
             parameters=[{'use_sim_time': use_sim_time, 'autostart': True,
-                         'node_names': [vector_server, info_server]}],
+                         'node_names': [*vector_servers, info_server]}],
         ),
         Node(
             package='keepout_mask_publisher', executable='run_keepout_mask_publisher.py',

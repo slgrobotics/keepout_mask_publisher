@@ -16,7 +16,7 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 ## What is this package for?
 
 A robot exploring a yard needs to know where it may drive. 
-Give this package the corners of the allowed area and it draws a boundary on a grid that Nav2
+Give this package the shape of the allowed area and it draws a boundary on a grid that Nav2
 can use to plan paths. For example, you can describe a test yard **using GPS coordinates** and keep the robot's planned paths inside it.
 
 ## Build and run
@@ -41,7 +41,7 @@ ros2 launch keepout_mask_publisher keepout_mask_publisher.launch.py use_sim_time
 Start a map publisher and the robot's localization stack. Pass
 `use_sim_time:=true` with a simulated clock. The input map topic is `map` and
 the expected frame defaults to `map`. Set `map_frame` when the map uses a
-different frame. The launch starts Vector Object Server, Costmap Filter Info
+different frame. The launch starts two Vector Object Servers, the Costmap Filter Info
 Server, and their lifecycle manager.
 
 ## Polygon configuration
@@ -54,29 +54,51 @@ keepout_mask_publisher:
   coordinate_mode: xy
   update_rate_hz: 2.0
 
-keep_in_polygon:
+keep_in_zone:
+  name: Yard
+  description: Outer yard boundary.
+  shape: polygon
+  opacity: 100
   vertices:
     - {x: -2.0, y: -2.0}
     - {x: 10.0, y: -2.0}
     - {x: 10.0, y: 8.0}
     - {x: -2.0, y: 8.0}
+
+keep_out_zones:
+  - name: Garden bed
+    description: Leave room around the garden bed.
+    shape: circle
+    opacity: 60
+    center: {x: 5.0, y: 3.0}
+    radius_m: 1.5
 ```
 
 > **Tip:** see example configuration **using GPS coordinates** [here](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/config/keepout_test_patrol_world.yaml)
+
+Provide one keep-in zone and zero or more keep-out zones. Every zone has a
+unique name and a description. Either kind can be a polygon with
+`vertices` or a circle with a `center` and `radius_m`.
 
 XY coordinates are meters in the map frame. For GPS, set
 `coordinate_mode: gps`, supply WGS84 `latitude` and `longitude` in degrees,
 and optionally set `world_origin.elevation_m`. GPS mode calls `/fromLL` at
 each refresh and uses the frame reported by `odometry/gps` to transform the
-results into the map frame. The defaults are `xy` and 2 Hz.
+results into the map frame. Each point can carry both coordinate pairs.
+The selected mode applies to all zones, and radii are always in meters.
+The defaults are `xy` and 2 Hz.
+
+Opacity is an integer from 0 through 100. The keep-in opacity applies
+outside its shape. A keep-out opacity applies inside its shape. Zero leaves
+the underlying costmap alone, 100 is lethal, and overlaps use the highest
+opacity.
 
 ## Nav2 integration
 
 Enable `nav2_costmap_2d::KeepoutFilter` in the global and local costmaps and use
 `keepout_costmap_filter_info` as its `filter_info_topic`. The info server
-points both filters at `keepout_filter_mask`, where Vector Object Server
-publishes full occupancy grids with lethal cells outside the polygon and
-transparent cells inside.
+points both filters at `keepout_filter_mask`, where the publisher combines rasterized
+zones into a full occupancy grid.
 
 -----------------------
 

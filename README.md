@@ -20,15 +20,17 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 
 ## What is this package for?
 
-A robot exploring a yard needs to know where it may drive. 
+A robot exploring a yard needs to know where it may drive.
 Give this package the shape of the allowed area and it draws a boundary on a grid that Nav2
 can use to plan paths. For example, you can describe a test yard **using GPS coordinates** and keep the robot's planned paths inside it.
 
-You can assign *keepout* zones inside the *keepin* zone and Nav2's `keepout_filter` would avoid these zones [while planning routes](https://docs.nav2.org/rolling/tutorials/general_tutorials/navigation2_with_keepout_filter/navigation2_with_keepout_filter/).
+You can also add keep-out zones inside the keep-in zone. Nav2's
+`keepout_filter` applies each zone's cost when [planning routes](https://docs.nav2.org/rolling/tutorials/general_tutorials/navigation2_with_keepout_filter/navigation2_with_keepout_filter/).
 
-There are two ROS2 nodes that support this functionality:
-- `keepout_mask_publisher` loads a YAML file and publishes a keepout zones mask for Nav2 to consume
-- `boundary_distance_publisher` - loads a YAML file and publishes closest distance to the boundary and geometric return guidance
+Two ROS 2 nodes support this functionality.
+
+- `keepout_mask_publisher` loads a YAML file and publishes a keepout mask for Nav2.
+- `boundary_distance_publisher` loads the same YAML file and publishes the signed distance to the nearest boundary point and geometric return guidance.
 
 Desktop tools help in editing the YAML file.
 
@@ -56,12 +58,13 @@ source install/setup.bash
 ros2 launch keepout_mask_publisher keepout_mask_publisher.launch.py \
   polygon_file:=/absolute/path/to/polygon.yaml
 
-# For example, for Dragger robot in *test_patrol_world*:
+# For Dragger in test_patrol_world, use the Articubot One wrapper.
 
-ros2 launch keepout_mask_publisher keepout_mask_publisher.launch.py use_sim_time:=true \
-  polygon_file:=$HOME/robot_ws/src/articubot_one/robots/dragger/config/keepout_test_patrol_world.yaml
-
+ros2 launch articubot_one keepout_mask_publisher.launch.py use_sim_time:=true
 ```
+
+The Articubot One wrapper uses Dragger's installed `keepout_test_patrol_world.yaml`
+and `nav2_params.yaml` by default. Build and source `articubot_one` to use it.
 
 Start a map publisher and the robot's localization stack. Pass
 `use_sim_time:=true` with a simulated clock. The input map topic is `map` and
@@ -97,9 +100,10 @@ keep_out_zones:
     radius_m: 1.5
 ```
 
-> **Tip:** see:
-> - example configuration **using GPS coordinates** [here](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/config/keepout_test_patrol_world.yaml)
-> - Nav2 configuration [example](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/config/nav2_params.yaml)
+> **Tip**
+>
+> - [Example configuration using GPS coordinates](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/config/keepout_test_patrol_world.yaml)
+> - [Nav2 configuration example](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/config/nav2_params.yaml)
 
 Provide one keep-in zone and zero or more keep-out zones. Every zone has a
 unique name and a description. Either kind can be a polygon with
@@ -108,11 +112,16 @@ unique name and a description. Either kind can be a polygon with
 XY coordinates are meters in the map frame. For GPS, set
 `coordinate_mode: gps`, supply WGS84 `latitude` and `longitude` in degrees,
 and optionally set `world_origin.elevation_m`. GPS mode calls `/fromLL` at
-each refresh and uses the frame reported by `odometry/gps` to transform the
-results into the map frame. Each point can carry both coordinate pairs.
+each refresh. Its response gives a point in meters without a frame ID. Both
+nodes use `header.frame_id` from `odometry/gps` by default. Set the ROS
+parameter `from_ll_frame` to the actual output frame of `/fromLL` when you
+need to supply it explicitly. TF connects that frame to the configured map
+frame when they differ. Each point can carry both coordinate pairs.
 The selected mode applies to all zones, and radii are always in meters.
-Coordinate mode defaults to `xy`. The mask publisher's ROS parameter
-`update_rate_hz` defaults to 2 Hz.
+Set `coordinate_mode` at the top level of the site YAML. It defaults to `xy`.
+The mask publisher's ROS parameter `update_rate_hz` defaults to 2 Hz.
+`mask_padding_m` adds space around the raster bounds. It defaults to 5 m.
+Dragger's ROS parameters set it to 3 m.
 
 Opacity is an integer from 0 through 100. The keep-in opacity applies
 outside its shape. A keep-out opacity applies inside its shape. Zero leaves
@@ -157,11 +166,12 @@ defaults to 2 Hz.
 | --- | --- | --- |
 | `/geofence/distance_to_boundary` | `std_msgs/msg/Float32` | Signed distance in meters. Positive inside, zero on the perimeter, negative outside. |
 | `/geofence/vector_to_boundary` | `geometry_msgs/msg/Vector3Stamped` | Displacement in meters from the robot to the nearest point on the perimeter, expressed in `map_frame`. |
-| `/geofence/return_goal` | `geometry_msgs/msg/PoseStamped` | Pose at the closest point in the 1 m inward inset, expressed in `map_frame`. Its yaw faces from the robot toward the return point. |
+| `/geofence/return_goal` | `geometry_msgs/msg/PoseStamped` | Pose at the closest point in the 1 m inward inset, expressed in `map_frame`. Its yaw points from the robot toward the return point. |
 | `/geofence/return_bearing` | `std_msgs/msg/Float32` | Direction from the robot to the return goal in degrees clockwise from north. 0° is north and 90° is east. |
 
 The vector, goal, and bearing are published only while the signed distance
-is negative. The goal and bearing also require enough room for a 1 m inset.
+is negative. The goal and bearing also require enough room for a 1 m inset,
+and the bearing requires a resolved north direction.
 GPS mode derives true north by projecting a short line of constant longitude
 through `/fromLL`. In XY mode, `world_origin.heading_deg` sets the compass
 heading of the map's +Y axis, which points north by default. The return goal
@@ -174,19 +184,23 @@ They use the Python dependencies installed above.
 
 ### Desktop zone editor
 
-The Desktop zone editor helps assigning and editing keep-in zones by displaying the contents of the keepout_*.yaml file.
+The desktop zone editor displays and edits the keep-in and keep-out zones
+in a keepout YAML file.
 
 <img width="1780" height="1177" alt="Desktop zone editor" src="https://github.com/user-attachments/assets/0d490ea0-9965-4d57-834f-51ddc397a4d4" />
 
 ```bash
-python3 ~/robot_ws/src/keepout_mask_publisher/scripts/keepout_mask_viewer.py   ~/robot_ws/src/articubot_one/robots/dragger/config/keepout_test_patrol_world.yaml
+python3 ~/robot_ws/src/keepout_mask_publisher/scripts/keepout_mask_viewer.py \
+  ~/robot_ws/src/articubot_one/robots/dragger/config/keepout_test_patrol_world.yaml
 
-   or
+# Or open another site.
 
 python3 ~/robot_ws/src/keepout_mask_publisher/scripts/keepout_mask_viewer.py /absolute/path/to/keepout.yaml
 ```
 
 Omit the path to reopen the most recently opened YAML or choose a file.
+The editor remembers the window size, 1 m or 10 m grid spacing, and the last
+file's zoom and map center in `~/.ros/keepout_mask_viewer.json`.
 
 Select a zone in the sidebar. The editing toolbar provides these controls.
 
@@ -211,14 +225,15 @@ edited points when their reference is unavailable.
 An optional `background_map` overlays a georeferenced image beneath the zones.
 Set `map_image` to a path and specify two distinct `reference_points`, each
 with zero-based image `x` and `y` and WGS84 `latitude` and `longitude`. The
-viewer fits translation, rotation, and a uniform scale to the two points.
+viewer fits translation, rotation, and a uniform scale to the two points
+and marks them with magenta crosses.
 Relative image paths are resolved from the YAML directory. An XY view needs
 a geographic `world_origin` to align the image.
 
 ### Image anchor viewer
 
-For an outdoors operation it is important to anchor your map image (i.e. a screenshot of Google Maps) to geographic coordinates.
-Image anchor viewer allows you to do that.
+For outdoor use, you can anchor a map image, such as a Google Maps screenshot,
+to geographic coordinates with the image anchor viewer.
 
 <img width="1434" height="844" alt="Image anchor viewer" src="https://github.com/user-attachments/assets/c31978db-8e11-45a6-9cb4-f50f2cfb852c" />
 
@@ -228,7 +243,7 @@ pixels in the YAML's `background_map.map_image`.
 ```bash
 python3 ~/robot_ws/src/keepout_mask_publisher/scripts/image_viewer.py
 
-  or
+# Or open another site.
 
 python3 ~/robot_ws/src/keepout_mask_publisher/scripts/image_viewer.py /absolute/path/to/keepout.yaml
 ```

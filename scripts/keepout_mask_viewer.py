@@ -5,7 +5,7 @@ From the package directory, with Tkinter, NumPy, and PyYAML installed, run:
 
     python3 scripts/keepout_mask_viewer.py /absolute/path/to/keepout.yaml
 
-With no path, use the file chooser. The window shows the zone shapes, their
+With no path, the viewer reopens the most recent YAML or shows a file chooser. The window shows the zone shapes, their
 names and descriptions, and the highest opacity at each point. GPS coordinates
 are shown in local east/north meters around the YAML origin or first boundary
 point. Drag to pan, scroll to zoom, and use Fit to see all zones. Use the
@@ -13,11 +13,13 @@ Grid menu to choose 1 m or 10 m cells. The thick lines mark coordinate zero.
 The rulers show distances in meters. The cursor also shows latitude and
 longitude when the map has a geographic reference. A compass appears when
 the YAML gives a world heading.
-On close, the viewer saves its window size in ~/.ros/keepout_mask_viewer_size.
+On close, the viewer saves the window size, grid spacing, and last opened
+YAML path in ~/.ros/keepout_mask_viewer.json.
 """
 
 import argparse
 from dataclasses import dataclass
+import json
 import logging
 from math import atan2, ceil, cos, degrees, floor, hypot, isfinite, log10, radians, sin, sqrt
 from pathlib import Path
@@ -175,8 +177,11 @@ class Viewer:
     def __init__(self, root):
         self.root = root
         root.title('Keepout Mask Viewer')
-        self.size_file = Path.home() / '.ros' / 'keepout_mask_viewer_size'
-        root.geometry(self.restore_size())
+        self.state_file = Path.home() / '.ros' / 'keepout_mask_viewer.json'
+        state = self.restore_state()
+        saved_path = state.get('yaml_file')
+        self.last_file = Path(saved_path) if isinstance(saved_path, str) and saved_path else None
+        root.geometry(self.restore_size(state.get('window_size')))
         root.minsize(650, 400)
         root.protocol('WM_DELETE_WINDOW', self.close)
         toolbar = ttk.Frame(root, padding=(10, 7))
@@ -185,7 +190,8 @@ class Viewer:
         ttk.Button(toolbar, text='Fit', command=self.fit).pack(side='left', padx=8)
         ttk.Label(toolbar, text='Grid').pack(side='left', padx=(4, 5))
         self.grid_spacing = ttk.Combobox(toolbar, values=('1 m', '10 m'), state='readonly', width=5)
-        self.grid_spacing.set('10 m')
+        spacing = state.get('grid_spacing')
+        self.grid_spacing.set(spacing if spacing in ('1 m', '10 m') else '10 m')
         self.grid_spacing.pack(side='left')
         self.grid_spacing.bind('<<ComboboxSelected>>', lambda _: self.schedule())
         self.filename = ttk.Label(toolbar)
@@ -219,27 +225,59 @@ class Viewer:
         self.job = None
         self.image = None
 
-    def restore_size(self):
+    def restore_state(self):
         try:
-            width, height = map(int, self.size_file.read_text(encoding='ascii').strip().split('x'))
-            if width >= 650 and height >= 400:
-                return f'{width}x{height}'
+            state = json.loads(self.state_file.read_text(encoding='utf-8'))
+            if not isinstance(state, dict):
+                raise ValueError('Viewer settings must be a JSON object')
+            return state
         except FileNotFoundError:
-            pass
+            size_file = self.state_file.with_name('keepout_mask_viewer_size')
+            try:
+                return {'window_size': size_file.read_text(encoding='ascii').strip()}
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                LOGGER.warning('Could not restore previous window size: %s', exc)
         except (OSError, ValueError) as exc:
-            LOGGER.warning('Could not restore window size: %s', exc)
+            LOGGER.warning('Could not restore viewer settings: %s', exc)
+        return {}
+
+    @staticmethod
+    def restore_size(size):
+        if isinstance(size, str):
+            try:
+                width, height = map(int, size.split('x'))
+                if width >= 650 and height >= 400:
+                    return f'{width}x{height}'
+            except ValueError:
+                LOGGER.warning('Invalid saved window size: %s', size)
         return '1050x690'
 
     def close(self):
         if self.job is not None:
             self.root.after_cancel(self.job)
+        state = {
+            'window_size': f'{self.root.winfo_width()}x{self.root.winfo_height()}',
+            'grid_spacing': self.grid_spacing.get(),
+            'yaml_file': str(self.last_file) if self.last_file is not None else None,
+        }
         try:
-            self.size_file.parent.mkdir(parents=True, exist_ok=True)
-            self.size_file.write_text(
-                f'{self.root.winfo_width()}x{self.root.winfo_height()}\n', encoding='ascii')
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            self.state_file.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
         except OSError as exc:
-            LOGGER.warning('Could not save window size: %s', exc)
+            LOGGER.warning('Could not save viewer settings: %s', exc)
         self.root.destroy()
+
+    def reopen_last_file(self):
+        if self.last_file is not None:
+            try:
+                self.load(self.last_file)
+                return
+            except (OSError, yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                LOGGER.warning('Could not reopen %s: %s', self.last_file, exc)
+                self.last_file = None
+        self.open_file()
 
     def open_file(self):
         filename = filedialog.askopenfilename(
@@ -252,7 +290,9 @@ class Viewer:
                 messagebox.showerror('Could not open keepout YAML', str(exc), parent=self.root)
 
     def load(self, path):
+        path = path.absolute()
         self.mode, self.zones, self.to_gps, self.heading = load_zones(path)
+        self.last_file = path
         self.filename.configure(text=f'{path.name}  ·  {self.mode.upper()}')
         self.details.configure(state='normal')
         self.details.delete('1.0', 'end')
@@ -461,7 +501,7 @@ def main():
             root.destroy()
             parser.exit(1, f'Could not read keepout YAML: {exc}\n')
     else:
-        root.after_idle(viewer.open_file)
+        root.after_idle(viewer.reopen_last_file)
     root.mainloop()
 
 

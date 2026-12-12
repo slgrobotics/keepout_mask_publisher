@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""View a keepout-mask YAML file in a desktop window without ROS.
+"""View and edit a keepout-mask YAML file in a desktop window without ROS.
 
 From the package directory, with Tkinter, NumPy, and PyYAML installed, run:
 
@@ -12,22 +12,25 @@ point. Drag to pan, scroll to zoom, and use Fit to see all zones. Use the
 Grid menu to choose 1 m or 10 m cells. The thick lines mark coordinate zero.
 The rulers show distances in meters. The cursor also shows latitude and
 longitude when the map has a geographic reference. A compass appears when
-the YAML gives a world heading.
+the YAML gives a world heading. Select editing tools in the second toolbar.
+Save and Save As use ruamel.yaml to retain the original YAML comments.
 On close, the viewer saves the window size, grid spacing, last opened YAML,
 and its map view in ~/.ros/keepout_mask_viewer.json.
 """
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
-from math import atan2, ceil, cos, degrees, floor, hypot, isfinite, log10, radians, sin, sqrt
+from math import atan2, ceil, cos, degrees, dist, floor, hypot, isfinite, log10, radians, sin, sqrt
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 import yaml
+
+from keepout_yaml_document import ZoneDocument
 
 
 LOGGER = logging.getLogger(__name__)
@@ -105,9 +108,9 @@ def zone_points(zone):
     raise ValueError(f"Unknown zone shape {zone['shape']!r}")
 
 
-def load_zones(path):
-    with path.open(encoding='utf-8') as stream:
-        config = yaml.safe_load(stream)
+def load_zones(path, config=None):
+    if config is None:
+        config = yaml.safe_load(path.read_text(encoding='utf-8'))
     mode = config.get('keepout_mask_publisher', {}).get('coordinate_mode', 'xy')
     keep_in = config['keep_in_zone']
     raw_zones = [keep_in, *config.get('keep_out_zones', [])]
@@ -165,6 +168,37 @@ def load_zones(path):
     return mode, zones, to_gps, heading
 
 
+def simple_polygon(points):
+    """Reject collapsed edges, zero area, and intersections between non-adjacent edges."""
+    if len(set(points)) != len(points):
+        return False
+    edges = list(zip(points, points[1:] + points[:1]))
+    if abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in edges)) <= 1e-8:
+        return False
+
+    def orientation(a, b, c):
+        cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        return 0 if abs(cross) <= 1e-9 else (1 if cross > 0 else -1)
+
+    def on_segment(a, b, c):
+        return all(min(start, end) - 1e-9 <= point <= max(start, end) + 1e-9
+                   for start, end, point in zip(a, b, c))
+
+    for first, (a, b) in enumerate(edges):
+        for second in range(first + 2, len(edges)):
+            if first == 0 and second == len(edges) - 1:
+                continue
+            c, d = edges[second]
+            ab_c, ab_d = orientation(a, b, c), orientation(a, b, d)
+            cd_a, cd_b = orientation(c, d, a), orientation(c, d, b)
+            if ab_c * ab_d < 0 and cd_a * cd_b < 0:
+                return False
+            if (ab_c == 0 and on_segment(a, b, c) or ab_d == 0 and on_segment(a, b, d)
+                    or cd_a == 0 and on_segment(c, d, a) or cd_b == 0 and on_segment(c, d, b)):
+                return False
+    return True
+
+
 def opacity_grid(zones, x, y):
     keep_in, *keep_out = zones
     values = np.where(keep_in.contains(x, y), 0, keep_in.opacity).astype(np.uint8)
@@ -189,6 +223,9 @@ class Viewer:
         toolbar = ttk.Frame(root, padding=(10, 7))
         toolbar.pack(fill='x')
         ttk.Button(toolbar, text='Open YAML…', command=self.open_file).pack(side='left')
+        ttk.Button(toolbar, text='Save', command=self.save_file).pack(side='left', padx=(8, 2))
+        ttk.Button(toolbar, text='Save As…', command=lambda: self.save_file(save_as=True)).pack(side='left')
+        root.bind('<Control-s>', lambda _: self.save_file())
         ttk.Button(toolbar, text='Fit', command=self.fit).pack(side='left', padx=8)
         ttk.Label(toolbar, text='Grid').pack(side='left', padx=(4, 5))
         self.grid_spacing = ttk.Combobox(toolbar, values=('1 m', '10 m'), state='readonly', width=5)
@@ -199,6 +236,13 @@ class Viewer:
         self.filename = ttk.Label(toolbar)
         self.filename.pack(side='left', padx=8)
 
+        tools = ttk.Frame(root, padding=(10, 0, 10, 6))
+        tools.pack(fill='x')
+        self.tool = tk.StringVar(value='Pan')
+        for label in ('Pan', 'Edit', 'Split Edge', 'Add Square', 'Add Circle'):
+            ttk.Radiobutton(tools, text=label, value=label, variable=self.tool).pack(side='left', padx=(0, 8))
+        ttk.Label(tools, text='Edit: drag a handle or the zone body').pack(side='left', padx=4)
+
         panes = ttk.Panedwindow(root, orient='horizontal')
         panes.pack(fill='both', expand=True)
         self.canvas = tk.Canvas(panes, background='#f7f9f9', highlightthickness=0)
@@ -206,22 +250,44 @@ class Viewer:
         panes.add(self.canvas, weight=3)
         panes.add(sidebar, weight=1)
         ttk.Label(sidebar, text='Zones', font=('TkDefaultFont', 12, 'bold')).pack(anchor='w')
-        self.details = tk.Text(sidebar, width=32, wrap='word', relief='flat', padx=5, pady=8)
-        scrollbar = ttk.Scrollbar(sidebar, command=self.details.yview)
-        self.details.configure(yscrollcommand=scrollbar.set, state='disabled')
+        list_frame = ttk.Frame(sidebar)
+        list_frame.pack(fill='x', pady=5)
+        self.zone_list = tk.Listbox(list_frame, height=8, exportselection=False)
+        scrollbar = ttk.Scrollbar(list_frame, command=self.zone_list.yview)
+        self.zone_list.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side='right', fill='y')
+        self.zone_list.pack(side='left', fill='x', expand=True)
+        self.zone_list.bind('<<ListboxSelect>>', self.select_from_list)
+        opacity_row = ttk.Frame(sidebar)
+        opacity_row.pack(fill='x', pady=(3, 8))
+        ttk.Label(opacity_row, text='Opacity').pack(side='left')
+        self.opacity = tk.StringVar()
+        spin = ttk.Spinbox(opacity_row, from_=0, to=100, width=4, textvariable=self.opacity)
+        spin.pack(side='left', padx=6)
+        spin.bind('<Return>', lambda _: self.apply_opacity())
+        ttk.Button(opacity_row, text='Apply', command=self.apply_opacity).pack(side='left')
+        self.details = tk.Text(sidebar, width=32, height=6, wrap='word', relief='flat',
+                               padx=5, pady=8, state='disabled')
         self.details.pack(fill='both', expand=True)
         self.status = ttk.Label(root, text='Open a keepout YAML file', padding=(10, 5))
         self.status.pack(fill='x')
 
         self.canvas.bind('<Configure>', lambda _: self.schedule())
-        self.canvas.bind('<ButtonPress-1>', self.begin_pan)
-        self.canvas.bind('<B1-Motion>', self.pan)
+        self.canvas.bind('<ButtonPress-1>', self.begin_action)
+        self.canvas.bind('<B1-Motion>', self.drag_action)
+        self.canvas.bind('<ButtonRelease-1>', self.finish_action)
+        self.canvas.bind('<ButtonPress-2>', self.begin_pan)
+        self.canvas.bind('<B2-Motion>', self.pan)
         self.canvas.bind('<Motion>', self.cursor)
         self.canvas.bind('<MouseWheel>', self.zoom)
         self.canvas.bind('<Button-4>', self.zoom)
         self.canvas.bind('<Button-5>', self.zoom)
         self.zones = []
+        self.document = None
+        self.selected = None
+        self.drag = None
+        self.preview = None
+        self.dirty = False
         self.center = (0.0, 0.0)
         self.scale = 1.0
         self.job = None
@@ -257,6 +323,8 @@ class Viewer:
         return '1050x690'
 
     def close(self):
+        if not self.confirm_discard():
+            return
         if self.job is not None:
             self.root.after_cancel(self.job)
         state = {
@@ -290,7 +358,7 @@ class Viewer:
     def open_file(self):
         filename = filedialog.askopenfilename(
             parent=self.root, filetypes=[('YAML files', '*.yaml *.yml'), ('All files', '*')])
-        if filename:
+        if filename and self.confirm_discard():
             try:
                 self.load(Path(filename))
             except (OSError, yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -299,21 +367,21 @@ class Viewer:
 
     def load(self, path):
         path = path.absolute()
-        mode, zones, to_gps, heading = load_zones(path)
+        document = ZoneDocument(path)
+        config = yaml.safe_load(document.text)
+        mode, zones, to_gps, heading = load_zones(path, config)
         reuse_view = bool(self.zones) and path == self.last_file and mode == self.mode
         self.mode, self.zones, self.to_gps, self.heading = mode, zones, to_gps, heading
+        self.has_world_origin = {'latitude', 'longitude'} <= (config.get('world_origin') or {}).keys()
         self.last_file = path
+        self.document = document
+        self.original_zones = tuple(zones)
+        self.point_sources = [list(range(len(zone.points))) for zone in zones]
+        self.selected = None
+        self.drag = self.preview = None
+        self.set_dirty(False)
         self.filename.configure(text=f'{path.name}  ·  {self.mode.upper()}')
-        self.details.configure(state='normal')
-        self.details.delete('1.0', 'end')
-        for i, zone in enumerate(self.zones):
-            kind = 'Keep in' if i == 0 else 'Keep out'
-            side = 'outside' if i == 0 else 'inside'
-            self.details.insert('end', f'{zone.name}\n', ('name',))
-            self.details.insert('end', f'{kind} · {zone.shape} · {zone.opacity}/100 {side}\n')
-            self.details.insert('end', f'{zone.description}\n\n')
-        self.details.tag_configure('name', font=('TkDefaultFont', 10, 'bold'))
-        self.details.configure(state='disabled')
+        self.update_zone_list()
         self.status.configure(text='Drag to pan  ·  Scroll to zoom  ·  Darker red means higher opacity')
         self.root.update_idletasks()
         if reuse_view or self.restore_map_view(path):
@@ -388,6 +456,7 @@ class Viewer:
                 px, py = min(p[0] for p in points), max(p[1] for p in points)
             self.canvas.create_text(px, py, text=zone.name, anchor='s', fill='#24151b',
                                     font=('TkDefaultFont', 9, 'bold'))
+        self.draw_handles()
         self.draw_compass(width, height)
         self.canvas.tag_raise('ruler')
 
@@ -478,6 +547,275 @@ class Viewer:
 
         axes = 'E / N' if self.mode == 'gps' else 'X / Y'
         self.canvas.create_text(ruler_width / 2, ruler_y + 12, text=f'{axes} (m)', **text_style)
+
+    def update_zone_list(self):
+        self.zone_list.delete(0, 'end')
+        for index, zone in enumerate(self.zones):
+            self.zone_list.insert('end', f"{'In' if index == 0 else 'Out'}   {zone.name}")
+        self.select_zone(self.selected)
+
+    def select_zone(self, index):
+        self.selected = index
+        self.zone_list.selection_clear(0, 'end')
+        self.details.configure(state='normal')
+        self.details.delete('1.0', 'end')
+        if index is not None:
+            zone = self.zones[index]
+            self.zone_list.selection_set(index)
+            self.zone_list.see(index)
+            self.details.insert('end', zone.description)
+            self.opacity.set(str(zone.opacity))
+        else:
+            self.opacity.set('')
+        self.details.configure(state='disabled')
+        self.schedule()
+
+    def select_from_list(self, _event):
+        selection = self.zone_list.curselection()
+        if selection:
+            self.select_zone(selection[0])
+
+    def set_dirty(self, dirty):
+        self.dirty = dirty
+        self.root.title(f"{'• ' if dirty else ''}Keepout Mask Viewer")
+
+    def apply_opacity(self):
+        if self.selected is None:
+            return
+        try:
+            value = int(self.opacity.get())
+            if not 0 <= value <= 100:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror('Invalid opacity', 'Enter an integer from 0 to 100.', parent=self.root)
+            return
+        zone = self.zones[self.selected]
+        if zone.opacity != value:
+            self.zones[self.selected] = replace(zone, opacity=value)
+            self.set_dirty(True)
+            self.schedule()
+
+    def confirm_discard(self):
+        if not self.dirty:
+            return True
+        answer = messagebox.askyesnocancel(
+            'Unsaved edits', 'Save changes before leaving this YAML?', parent=self.root)
+        if answer is None:
+            return False
+        return self.save_file() if answer else True
+
+    def save_file(self, save_as=False):
+        if self.document is None:
+            return False
+        target = self.document.path
+        if save_as:
+            filename = filedialog.asksaveasfilename(
+                parent=self.root, initialdir=target.parent, initialfile=target.name,
+                defaultextension='.yaml', filetypes=[('YAML files', '*.yaml *.yml')])
+            if not filename:
+                return False
+            target = Path(filename)
+
+        try:
+            active = ('latitude', 'longitude') if self.mode == 'gps' else ('x', 'y')
+            document = self.document.save(
+                target, self.original_zones, self.zones, self.point_sources,
+                self.encode_point, active)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            LOGGER.error('Could not save %s: %s', target, exc)
+            messagebox.showerror('Could not save keepout YAML', str(exc), parent=self.root)
+            return False
+
+        self.document = document
+        self.last_file = document.path
+        self.original_zones = tuple(self.zones)
+        self.point_sources = [list(range(len(zone.points))) for zone in self.zones]
+        self.set_dirty(False)
+        self.filename.configure(text=f'{self.last_file.name}  ·  {self.mode.upper()}')
+        self.status.configure(text=f'Saved {self.last_file}')
+        return True
+
+    def encode_point(self, point, dual):
+        x, y = point
+        coordinates = {}
+        if self.mode == 'gps' or (dual and self.to_gps is not None):
+            gps = self.to_gps(x, y)
+            if gps is None:
+                raise ValueError('The edited point is outside the local GPS projection.')
+            coordinates.update(latitude=round(gps[0], 12), longitude=round(gps[1], 12))
+        if self.mode == 'gps' and dual and self.has_world_origin:
+            yaw = radians(self.heading or 0.0)
+            x, y = x * cos(yaw) + y * sin(yaw), -x * sin(yaw) + y * cos(yaw)
+            coordinates.update(x=round(x, 6), y=round(y, 6))
+        if self.mode == 'xy':
+            coordinates.update(x=round(x, 6), y=round(y, 6))
+        return coordinates
+
+    def canvas_at(self, point):
+        x, y = point
+        cx, cy = self.center
+        return (self.canvas.winfo_width() / 2 + (x - cx) * self.scale,
+                self.canvas.winfo_height() / 2 - (y - cy) * self.scale)
+
+    def picked_zone(self, point):
+        x, y = point
+        order = list(reversed(range(len(self.zones))))
+        if self.selected is not None:
+            order.remove(self.selected)
+            order.insert(0, self.selected)
+        x_values, y_values = np.array([x]), np.array([[y]])
+        for index in order:
+            if self.zones[index].contains(x_values, y_values).item():
+                return index
+        return None
+
+    def begin_action(self, event):
+        self.drag = None
+        if not self.zones or self.tool.get() == 'Pan':
+            self.begin_pan(event)
+            return
+        pointer = self.world_at(event.x, event.y)
+        tool = self.tool.get()
+        if tool in ('Add Square', 'Add Circle'):
+            self.drag = ('new', pointer, tool)
+            return
+        if tool == 'Split Edge':
+            self.split_edge(pointer)
+            return
+
+        if self.selected is not None:
+            zone = self.zones[self.selected]
+            if zone.shape == 'circle':
+                x, y = zone.points[0]
+                if dist(pointer, (x + zone.radius, y)) * self.scale <= 10:
+                    self.drag = ('radius', pointer, zone)
+                    return
+            else:
+                for index, point in enumerate(zone.points):
+                    if dist(pointer, point) * self.scale <= 10:
+                        self.drag = ('vertex', pointer, zone, index)
+                        return
+
+        picked = self.picked_zone(pointer)
+        if picked is not None:
+            self.select_zone(picked)
+            self.drag = ('move', pointer, self.zones[picked])
+
+    def drag_action(self, event):
+        if self.tool.get() == 'Pan' or not self.zones:
+            self.pan(event)
+            return
+        if self.drag is None:
+            return
+        action, start, original, *vertex = self.drag
+        pointer = self.world_at(event.x, event.y)
+        dx, dy = pointer[0] - start[0], pointer[1] - start[1]
+        if action == 'new':
+            self.preview = self.new_zone(original, start, hypot(dx, dy))
+        elif action == 'move':
+            self.zones[self.selected] = replace(
+                original, points=tuple((x + dx, y + dy) for x, y in original.points))
+        elif action == 'vertex':
+            index = vertex[0]
+            x, y = original.points[index]
+            points = list(original.points)
+            points[index] = (x + dx, y + dy)
+            self.zones[self.selected] = replace(original, points=tuple(points))
+        else:
+            radius = max(0.05, original.radius + dist(original.points[0], pointer)
+                         - dist(original.points[0], start))
+            self.zones[self.selected] = replace(original, radius=radius)
+        self.schedule()
+
+    def finish_action(self, event):
+        if self.drag is None:
+            return
+        self.drag_action(event)
+        action, start, original, *_ = self.drag
+        self.drag = None
+        if action == 'new':
+            zone, self.preview = self.preview, None
+            if dist(start, self.world_at(event.x, event.y)) * self.scale >= 5 and zone is not None:
+                self.zones.append(zone)
+                self.point_sources.append([None] * len(zone.points))
+                self.selected = len(self.zones) - 1
+                self.update_zone_list()
+                self.set_dirty(True)
+        else:
+            zone = self.zones[self.selected]
+            if action == 'vertex' and not simple_polygon(zone.points):
+                self.zones[self.selected] = original
+                self.status.configure(text='Vertex move canceled because it would cross or collapse an edge')
+            elif zone != original:
+                self.set_dirty(True)
+        self.schedule()
+
+    def split_edge(self, pointer):
+        if self.selected is None or self.zones[self.selected].shape != 'polygon':
+            self.status.configure(text='Select a polygon in the Zones list, then click near an edge')
+            return
+        zone = self.zones[self.selected]
+        candidates = []
+        for index, (start, end) in enumerate(zip(zone.points, zone.points[1:] + zone.points[:1])):
+            dx, dy = end[0] - start[0], end[1] - start[1]
+            length_sq = dx * dx + dy * dy
+            if length_sq:
+                ratio = ((pointer[0] - start[0]) * dx + (pointer[1] - start[1]) * dy) / length_sq
+                if 0 < ratio < 1:
+                    point = (start[0] + ratio * dx, start[1] + ratio * dy)
+                    if min(dist(point, start), dist(point, end)) * self.scale >= 4:
+                        candidates.append((dist(pointer, point), index + 1, point))
+        if not candidates or min(candidates)[0] * self.scale > 12:
+            self.status.configure(text='Click closer to the middle of a polygon edge')
+            return
+        _, index, point = min(candidates)
+        self.zones[self.selected] = replace(zone, points=zone.points[:index] + (point,) + zone.points[index:])
+        self.point_sources[self.selected].insert(index, None)
+        self.set_dirty(True)
+        self.schedule()
+
+    def new_zone(self, tool, center, radius):
+        square = tool == 'Add Square'
+        shape = 'polygon' if square else 'circle'
+        label = 'Square' if square else 'Circle'
+        names = {zone.name for zone in self.zones}
+        index = 1
+        while f'{label} {index}' in names:
+            index += 1
+        radius = max(0.05, radius)
+        x, y = center
+        points = (
+            ((x - radius, y - radius), (x + radius, y - radius),
+             (x + radius, y + radius), (x - radius, y + radius))
+            if square else (center,)
+        )
+        return Zone(f'{label} {index}', f'Keep-out {label.lower()}.', shape, 100,
+                    points, 0.0 if square else radius)
+
+    def draw_handles(self):
+        if self.selected is not None:
+            zone = self.zones[self.selected]
+            points = zone.points
+            if zone.shape == 'circle':
+                x, y = points[0]
+                points = ((x + zone.radius, y),)
+                self.canvas.create_line(*self.canvas_at((x, y)), *self.canvas_at(points[0]),
+                                        fill='#235568', width=2)
+            for point in points:
+                x, y = self.canvas_at(point)
+                self.canvas.create_rectangle(x - 4, y - 4, x + 4, y + 4,
+                                             fill='white', outline='#235568', width=2)
+        if self.preview is None:
+            return
+        zone = self.preview
+        if zone.shape == 'circle':
+            x, y = self.canvas_at(zone.points[0])
+            radius = zone.radius * self.scale
+            self.canvas.create_oval(x-radius, y-radius, x+radius, y+radius,
+                                    outline='#235568', width=2, dash=(4, 3))
+        else:
+            self.canvas.create_polygon([self.canvas_at(p) for p in zone.points],
+                                       outline='#235568', fill='', width=2, dash=(4, 3))
 
     def begin_pan(self, event):
         self.pointer = event.x, event.y

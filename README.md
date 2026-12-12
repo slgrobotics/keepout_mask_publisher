@@ -10,6 +10,7 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 - [Build and run](#build-and-run)
 - [Polygon configuration](#polygon-configuration)
 - [Nav2 integration](#nav2-integration)
+- [Desktop zone editor](#desktop-zone-editor)
 
 -------------
 
@@ -99,6 +100,33 @@ Enable `nav2_costmap_2d::KeepoutFilter` in the global and local costmaps and use
 `keepout_costmap_filter_info` as its `filter_info_topic`. The info server
 points both filters at `keepout_filter_mask`, where the publisher combines rasterized
 zones into a full occupancy grid.
+
+## Desktop zone editor
+
+Install the desktop dependencies on Ubuntu and run the viewer from the package
+directory.
+
+```bash
+sudo apt install python3-tk python3-numpy python3-yaml python3-ruamel.yaml
+python3 scripts/keepout_mask_viewer.py /absolute/path/to/keepout.yaml
+```
+
+Select a zone in the sidebar. The editing toolbar provides these controls.
+
+- **Edit** lets you drag a polygon corner, the radius handle on a circle,
+  or the body of the selected zone to move it.
+- **Split Edge** inserts a new vertex where you click near a selected polygon
+  edge. Switch to **Edit** to move the new corner.
+- **Add Square** and **Add Circle** create a keep-out zone. Drag from the center
+  to set the square's half-width or the circle's radius.
+- **Opacity** sets the selected zone's danger level after you click **Apply**.
+
+Use **Save As** to try edits on a copy. **Save** writes back to the open YAML.
+Both retain comments and write edits in the configured coordinate mode. In GPS
+mode, dragging works in local meters and saves WGS84 latitude and longitude.
+When both coordinate pairs are present and the YAML supplies a geographic
+origin, the editor updates both pairs. It removes alternate coordinates on
+edited points when their reference is unavailable.
 
 -----------------------
 

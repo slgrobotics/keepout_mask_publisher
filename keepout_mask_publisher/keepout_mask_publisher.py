@@ -90,14 +90,13 @@ class KeepoutMaskPublisher(Node):
             raise ValueError('polygon_file must name a keepout zone YAML file')
         path = Path(filename).expanduser()
         config = yaml.safe_load(path.read_text())
-        settings = config.get('keepout_mask_publisher', {})
         self.mode = self.declare_parameter(
-            'coordinate_mode', settings.get('coordinate_mode', 'xy')).value
+            'coordinate_mode', config.get('coordinate_mode', 'xy')).value
         if self.mode not in ('xy', 'gps'):
             raise ValueError('coordinate_mode must be xy or gps')
 
         rate = self.declare_parameter(
-            'update_rate_hz', float(settings.get('update_rate_hz', 2.0))).value
+            'update_rate_hz', 2.0).value
         if not isfinite(rate) or rate <= 0:
             raise ValueError('update_rate_hz must be finite and positive')
 

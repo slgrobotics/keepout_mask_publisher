@@ -131,7 +131,7 @@ def geographic_reference(config, mode):
 def load_zones(path, config=None):
     if config is None:
         config = yaml.safe_load(path.read_text(encoding='utf-8'))
-    mode = config.get('keepout_mask_publisher', {}).get('coordinate_mode', 'xy')
+    mode = config.get('coordinate_mode', 'xy')
     keep_in = config['keep_in_zone']
     raw_zones = [keep_in, *config.get('keep_out_zones', [])]
     gps_origin, heading, to_enu, to_gps = geographic_reference(config, mode)

@@ -93,9 +93,8 @@ class BoundaryDistancePublisher(Node):
             raise ValueError('polygon_file must name a keepout zone YAML file')
         path = Path(filename).expanduser()
         config = yaml.safe_load(path.read_text(encoding='utf-8'))
-        settings = config.get('keepout_mask_publisher', {})
         self.mode = self.declare_parameter(
-            'coordinate_mode', settings.get('coordinate_mode', 'xy')).value
+            'coordinate_mode', config.get('coordinate_mode', 'xy')).value
         if self.mode not in ('xy', 'gps'):
             raise ValueError('coordinate_mode must be xy or gps')
         self.zone = read_zone(config['keep_in_zone'], self.mode)
@@ -104,7 +103,7 @@ class BoundaryDistancePublisher(Node):
         self.from_ll_frame = self.declare_parameter('from_ll_frame', '').value
         rate = self.declare_parameter('publish_rate_hz', 10.0).value
         refresh = self.declare_parameter(
-            'gps_refresh_rate_hz', float(settings.get('update_rate_hz', 2.0))).value
+            'gps_refresh_rate_hz', 2.0).value
         if not all(isfinite(value) and value > 0 for value in (rate, refresh)):
             raise ValueError('Publish and GPS refresh rates must be finite and positive')
         world_origin = config.get('world_origin') or {}

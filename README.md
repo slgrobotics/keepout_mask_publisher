@@ -36,7 +36,8 @@ sudo apt install python3-tk python3-pil python3-pil.imagetk python3-yaml python3
 ```
 
 Build the package with ROS 2 Lyrical and run the mask publisher with Nav2's
-Vector Object Server.
+Vector Object Server. Pass `params_file:=/absolute/path/to/params.yaml` to
+load ROS overrides for the mask publisher.
 
 ```bash
 source /opt/ros/lyrical/setup.bash
@@ -65,9 +66,7 @@ List the vertices in perimeter order. The final edge closes back to the first
 vertex.
 
 ```yaml
-keepout_mask_publisher:
-  coordinate_mode: xy
-  update_rate_hz: 2.0
+coordinate_mode: xy
 
 keep_in_zone:
   name: Yard
@@ -101,7 +100,8 @@ and optionally set `world_origin.elevation_m`. GPS mode calls `/fromLL` at
 each refresh and uses the frame reported by `odometry/gps` to transform the
 results into the map frame. Each point can carry both coordinate pairs.
 The selected mode applies to all zones, and radii are always in meters.
-The defaults are `xy` and 2 Hz.
+Coordinate mode defaults to `xy`. The mask publisher's ROS parameter
+`update_rate_hz` defaults to 2 Hz.
 
 Opacity is an integer from 0 through 100. The keep-in opacity applies
 outside its shape. A keep-out opacity applies inside its shape. Zero leaves
@@ -128,6 +128,7 @@ in simulation. Set `use_sim_time` to match the robot's clock.
 
 ```bash
 ros2 run keepout_mask_publisher run_boundary_distance_publisher.py --ros-args \
+  --params-file "$HOME/robot_ws/src/articubot_one/robots/dragger/config/nav2_params.yaml" \
   -p use_sim_time:=true \
   -p polygon_file:="$HOME/robot_ws/src/articubot_one/robots/dragger/config/keepout_test_patrol_world.yaml"
 ```
@@ -136,8 +137,8 @@ The node needs TF for the robot pose. The default `base_frame` is
 `base_link` and the default `map_frame` is `map`. GPS mode also needs
 `/fromLL` and uses the frame from `odometry/gps` unless you set
 `from_ll_frame` explicitly. Set `publish_rate_hz` to change the default
-10 Hz output rate. In GPS mode, `gps_refresh_rate_hz` defaults to the
-YAML's `update_rate_hz`, or 2 Hz if omitted.
+10 Hz output rate. In GPS mode, the ROS parameter `gps_refresh_rate_hz`
+defaults to 2 Hz.
 
 ### Published topics
 

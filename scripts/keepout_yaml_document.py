@@ -1,5 +1,6 @@
 """Save edited zone geometry while retaining the YAML document's comments."""
 
+from os.path import relpath
 from pathlib import Path
 from shutil import copymode
 from tempfile import NamedTemporaryFile
@@ -10,7 +11,7 @@ class ZoneDocument:
         self.path = path
         self.text = path.read_text(encoding='utf-8') if text is None else text
 
-    def save(self, path, original, zones, sources, encode_point, active_keys):
+    def save(self, path, original, zones, zone_sources, point_sources, encode_point, active_keys):
         try:
             from ruamel.yaml import YAML
             from ruamel.yaml.comments import CommentedMap
@@ -29,6 +30,11 @@ class ZoneDocument:
             config = yaml.load(self.text)
         except YAMLError as exc:
             raise ValueError(f'Could not round-trip the original YAML: {exc}') from exc
+        background = config.get('background_map')
+        if background and path.parent != self.path.parent.resolve():
+            image = Path(background['map_image']).expanduser()
+            if not image.is_absolute():
+                background['map_image'] = relpath(self.path.parent / image, path.parent)
         keep_out = config.setdefault('keep_out_zones', [])
         raw_zones = [config['keep_in_zone'], *keep_out]
         dual_keys = {'x', 'y', 'latitude', 'longitude'}
@@ -52,8 +58,13 @@ class ZoneDocument:
                 result.fa.set_flow_style()
             return result
 
-        for index, zone in enumerate(zones):
-            if index >= len(original):
+        retained_zones = set(zone_sources)
+        for source_index in range(len(raw_zones) - 1, 0, -1):
+            if source_index not in retained_zones:
+                del keep_out[source_index - 1]
+
+        for zone, source_index, vertices_sources in zip(zones, zone_sources, point_sources, strict=True):
+            if source_index is None:
                 raw = CommentedMap(name=zone.name, description=zone.description,
                                    shape=zone.shape, opacity=zone.opacity)
                 if zone.shape == 'circle':
@@ -64,8 +75,8 @@ class ZoneDocument:
                 keep_out.append(raw)
                 continue
 
-            before = original[index]
-            raw = raw_zones[index]
+            before = original[source_index]
+            raw = raw_zones[source_index]
             if zone.opacity != before.opacity:
                 raw['opacity'] = zone.opacity
             if zone.shape == 'circle':
@@ -79,7 +90,11 @@ class ZoneDocument:
             vertices = raw['vertices']
             dual = any(dual_keys <= vertex.keys() for vertex in vertices)
             flow = bool(getattr(vertices[0], 'fa', None) and vertices[0].fa.flow_style())
-            for slot, (source, point) in enumerate(zip(sources[index], zone.points, strict=True)):
+            retained_vertices = set(vertices_sources)
+            for source in range(len(vertices) - 1, -1, -1):
+                if source not in retained_vertices:
+                    del vertices[source]
+            for slot, (source, point) in enumerate(zip(vertices_sources, zone.points, strict=True)):
                 if source is None:
                     vertices.insert(slot, new_point(point, dual, flow))
                 elif before.points[source] != point:

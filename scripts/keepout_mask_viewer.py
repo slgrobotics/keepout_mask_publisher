@@ -13,7 +13,10 @@ Grid menu to choose 1 m or 10 m cells. The thick lines mark coordinate zero.
 The rulers show distances in meters. The cursor also shows latitude and
 longitude when the map has a geographic reference. A compass appears when
 the YAML gives a world heading. Select editing tools in the second toolbar.
+Remove Corner deletes a polygon vertex. Delete Zone removes a keep-out zone.
+Undo or Ctrl+Z reverses edits made since opening or saving the file.
 Save and Save As use ruamel.yaml to retain the original YAML comments.
+Pillow displays a georeferenced image when the YAML specifies background_map.
 On close, the viewer saves the window size, grid spacing, last opened YAML,
 and its map view in ~/.ros/keepout_mask_viewer.json.
 """
@@ -108,23 +111,29 @@ def zone_points(zone):
     raise ValueError(f"Unknown zone shape {zone['shape']!r}")
 
 
+def geographic_reference(config, mode):
+    origin = config.get('world_origin') or {}
+    heading = float(origin['heading_deg']) if 'heading_deg' in origin else None
+    if heading is not None and not isfinite(heading):
+        raise ValueError('Invalid geographic origin heading')
+    if mode == 'gps' and not {'latitude', 'longitude'} <= origin.keys():
+        origin = zone_points(config['keep_in_zone'])[0]
+    gps_origin = None
+    to_enu = to_gps = None
+    if {'latitude', 'longitude'} <= origin.keys():
+        gps_origin = float(origin['latitude']), float(origin['longitude'])
+        to_enu, to_gps = enu_projector(*gps_origin)
+
+    return gps_origin, heading, to_enu, to_gps
+
+
 def load_zones(path, config=None):
     if config is None:
         config = yaml.safe_load(path.read_text(encoding='utf-8'))
     mode = config.get('keepout_mask_publisher', {}).get('coordinate_mode', 'xy')
     keep_in = config['keep_in_zone']
     raw_zones = [keep_in, *config.get('keep_out_zones', [])]
-    origin = config.get('world_origin') or {}
-    heading = float(origin['heading_deg']) if 'heading_deg' in origin else None
-    if heading is not None and not isfinite(heading):
-        raise ValueError('Invalid geographic origin heading')
-    if mode == 'gps' and not {'latitude', 'longitude'} <= origin.keys():
-        origin = zone_points(keep_in)[0]
-    gps_origin = None
-    to_gps = None
-    if {'latitude', 'longitude'} <= origin.keys():
-        gps_origin = float(origin['latitude']), float(origin['longitude'])
-        to_enu, to_gps = enu_projector(*gps_origin)
+    gps_origin, heading, to_enu, to_gps = geographic_reference(config, mode)
 
     if mode == 'gps':
         project = to_enu
@@ -166,6 +175,82 @@ def load_zones(path, config=None):
     for zone in zones:
         LOGGER.info('%s', zone)
     return mode, zones, to_gps, heading
+
+
+class BackgroundMap:
+    def __init__(self, image, anchors, heading, image_module):
+        self.image = image
+        self.image_module = image_module
+        (x0, y0, east0, north0), (x1, y1, east1, north1) = anchors
+        if x0 == x1 or y0 == y1 or east0 == east1 or north0 == north1:
+            raise ValueError('Background reference points must span both image and geographic axes')
+        self.x_per_meter = (x1 - x0) / (east1 - east0)
+        self.y_per_meter = (y1 - y0) / (north1 - north0)
+        self.pixel_offset = (
+            x0 + 0.5 - east0 * self.x_per_meter,
+            y0 + 0.5 - north0 * self.y_per_meter,
+        )
+        self.cos_yaw, self.sin_yaw = cos(heading), sin(heading)
+        self.cached_view = None
+        self.cached_pixels = None
+
+    def render(self, width, height, left, top, scale):
+        viewport = width, height, left, top, scale
+        if viewport != self.cached_view:
+            c, s = self.cos_yaw, self.sin_yaw
+            dx, dy = self.x_per_meter, self.y_per_meter
+            u, v = self.pixel_offset
+            # Pillow samples from the output canvas into the source image.
+            affine = (dx * c / scale, dx * s / scale, u + dx * (c * left - s * top),
+                      dy * s / scale, -dy * c / scale, v + dy * (s * left + c * top))
+            image = self.image.transform(
+                (width, height), self.image_module.Transform.AFFINE, affine,
+                resample=self.image_module.Resampling.BILINEAR)
+            self.cached_pixels = np.asarray(image)
+            self.cached_view = viewport
+        return self.cached_pixels
+
+    def blend(self, opacity, viewport):
+        image = self.render(*viewport)
+        visible = image[:, :, 3:4] / 255.0
+        shade = opacity[:, :, None] * 0.006
+        tinted = image[:, :, :3] * (1 - shade) + PALETTE[100] * shade
+        return np.rint(tinted * visible + PALETTE[opacity] * (1 - visible)).astype(np.uint8)
+
+
+def load_background(path, config, mode):
+    raw = config.get('background_map')
+    if raw is None:
+        return None
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise ValueError('Background images require Pillow (Ubuntu package python3-pil).') from exc
+
+    image_path = Path(raw['map_image']).expanduser()
+    if not image_path.is_absolute():
+        image_path = path.parent / image_path
+    _, heading, to_enu, _ = geographic_reference(config, mode)
+    if to_enu is None:
+        raise ValueError('A geographic world_origin is required for a background in XY mode.')
+    references = raw['reference_points']
+    if len(references) != 2:
+        raise ValueError('Provide two diagonal background reference points.')
+
+    with Image.open(image_path) as source:
+        image = source.convert('RGBA')
+    anchors = []
+    for ref in references:
+        x, y, lat, lon = (float(ref[key]) for key in ('x', 'y', 'latitude', 'longitude'))
+        if not (0 <= x < image.width and 0 <= y < image.height):
+            raise ValueError('Background reference pixel is outside the image.')
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError('Invalid background reference latitude or longitude.')
+        anchors.append((x, y, *to_enu(lat, lon)))
+    LOGGER.info('background_map=%s size=%sx%s reference_points=%s',
+                image_path, image.width, image.height, references)
+    yaw = radians(heading or 0.0) if mode == 'xy' else 0.0
+    return BackgroundMap(image, anchors, yaw, Image)
 
 
 def simple_polygon(points):
@@ -239,9 +324,11 @@ class Viewer:
         tools = ttk.Frame(root, padding=(10, 0, 10, 6))
         tools.pack(fill='x')
         self.tool = tk.StringVar(value='Pan')
-        for label in ('Pan', 'Edit', 'Split Edge', 'Add Square', 'Add Circle'):
+        for label in ('Pan', 'Edit', 'Split Edge', 'Remove Corner', 'Add Square', 'Add Circle'):
             ttk.Radiobutton(tools, text=label, value=label, variable=self.tool).pack(side='left', padx=(0, 8))
-        ttk.Label(tools, text='Edit: drag a handle or the zone body').pack(side='left', padx=4)
+        self.undo_button = ttk.Button(tools, text='Undo', command=self.undo, state='disabled')
+        self.undo_button.pack(side='left', padx=(0, 8))
+        root.bind('<Control-z>', lambda _: self.undo())
 
         panes = ttk.Panedwindow(root, orient='horizontal')
         panes.pack(fill='both', expand=True)
@@ -258,6 +345,9 @@ class Viewer:
         scrollbar.pack(side='right', fill='y')
         self.zone_list.pack(side='left', fill='x', expand=True)
         self.zone_list.bind('<<ListboxSelect>>', self.select_from_list)
+        self.delete_button = ttk.Button(sidebar, text='Delete Zone', command=self.delete_zone,
+                                        state='disabled')
+        self.delete_button.pack(anchor='w', pady=(0, 4))
         opacity_row = ttk.Frame(sidebar)
         opacity_row.pack(fill='x', pady=(3, 8))
         ttk.Label(opacity_row, text='Opacity').pack(side='left')
@@ -288,10 +378,12 @@ class Viewer:
         self.drag = None
         self.preview = None
         self.dirty = False
+        self.undo_stack = []
         self.center = (0.0, 0.0)
         self.scale = 1.0
         self.job = None
         self.image = None
+        self.background = None
 
     def restore_state(self):
         try:
@@ -370,19 +462,31 @@ class Viewer:
         document = ZoneDocument(path)
         config = yaml.safe_load(document.text)
         mode, zones, to_gps, heading = load_zones(path, config)
+        background_error = None
+        try:
+            background = load_background(path, config, mode)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            LOGGER.warning('Could not load background for %s: %s', path, exc)
+            background = None
+            background_error = str(exc)
         reuse_view = bool(self.zones) and path == self.last_file and mode == self.mode
         self.mode, self.zones, self.to_gps, self.heading = mode, zones, to_gps, heading
+        self.background = background
         self.has_world_origin = {'latitude', 'longitude'} <= (config.get('world_origin') or {}).keys()
         self.last_file = path
         self.document = document
         self.original_zones = tuple(zones)
+        self.zone_sources = list(range(len(zones)))
         self.point_sources = [list(range(len(zone.points))) for zone in zones]
         self.selected = None
         self.drag = self.preview = None
+        self.clear_undo()
         self.set_dirty(False)
         self.filename.configure(text=f'{path.name}  ·  {self.mode.upper()}')
         self.update_zone_list()
         self.status.configure(text='Drag to pan  ·  Scroll to zoom  ·  Darker red means higher opacity')
+        if background_error:
+            self.status.configure(text=f'Background unavailable: {background_error}')
         self.root.update_idletasks()
         if reuse_view or self.restore_map_view(path):
             self.schedule()
@@ -435,7 +539,12 @@ class Viewer:
         cx, cy = self.center
         x = cx + (np.arange(width) + 0.5 - width / 2) / self.scale
         y = cy - (np.arange(height)[:, None] + 0.5 - height / 2) / self.scale
-        rgb = PALETTE[opacity_grid(self.zones, x, y)]
+        opacity = opacity_grid(self.zones, x, y)
+        if self.background is None:
+            rgb = PALETTE[opacity]
+        else:
+            left, top = self.world_at(0, 0)
+            rgb = self.background.blend(opacity, (width, height, left, top, self.scale))
         ppm = f'P6\n{width} {height}\n255\n'.encode() + rgb.tobytes()
         self.image = tk.PhotoImage(data=ppm, format='PPM')
         self.canvas.delete('all')
@@ -556,6 +665,7 @@ class Viewer:
 
     def select_zone(self, index):
         self.selected = index
+        self.delete_button.configure(state='normal' if index is not None and index > 0 else 'disabled')
         self.zone_list.selection_clear(0, 'end')
         self.details.configure(state='normal')
         self.details.delete('1.0', 'end')
@@ -579,6 +689,27 @@ class Viewer:
         self.dirty = dirty
         self.root.title(f"{'• ' if dirty else ''}Keepout Mask Viewer")
 
+    def remember_edit(self, before_drag=None):
+        zones = self.zones.copy()
+        if before_drag is not None:
+            zones[self.selected] = before_drag
+        sources = [indices.copy() for indices in self.point_sources]
+        self.undo_stack.append((zones, self.zone_sources.copy(), sources, self.selected))
+        self.undo_button.configure(state='normal')
+
+    def clear_undo(self):
+        self.undo_stack.clear()
+        self.undo_button.configure(state='disabled')
+
+    def undo(self):
+        if self.undo_stack and self.drag is None:
+            self.zones, self.zone_sources, self.point_sources, self.selected = self.undo_stack.pop()
+            self.update_zone_list()
+            self.set_dirty(tuple(self.zones) != self.original_zones)
+            if not self.undo_stack:
+                self.undo_button.configure(state='disabled')
+        return 'break'
+
     def apply_opacity(self):
         if self.selected is None:
             return
@@ -591,6 +722,7 @@ class Viewer:
             return
         zone = self.zones[self.selected]
         if zone.opacity != value:
+            self.remember_edit()
             self.zones[self.selected] = replace(zone, opacity=value)
             self.set_dirty(True)
             self.schedule()
@@ -619,7 +751,7 @@ class Viewer:
         try:
             active = ('latitude', 'longitude') if self.mode == 'gps' else ('x', 'y')
             document = self.document.save(
-                target, self.original_zones, self.zones, self.point_sources,
+                target, self.original_zones, self.zones, self.zone_sources, self.point_sources,
                 self.encode_point, active)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             LOGGER.error('Could not save %s: %s', target, exc)
@@ -629,7 +761,9 @@ class Viewer:
         self.document = document
         self.last_file = document.path
         self.original_zones = tuple(self.zones)
+        self.zone_sources = list(range(len(self.zones)))
         self.point_sources = [list(range(len(zone.points))) for zone in self.zones]
+        self.clear_undo()
         self.set_dirty(False)
         self.filename.configure(text=f'{self.last_file.name}  ·  {self.mode.upper()}')
         self.status.configure(text=f'Saved {self.last_file}')
@@ -681,6 +815,9 @@ class Viewer:
             return
         if tool == 'Split Edge':
             self.split_edge(pointer)
+            return
+        if tool == 'Remove Corner':
+            self.remove_corner(pointer)
             return
 
         if self.selected is not None:
@@ -736,7 +873,9 @@ class Viewer:
         if action == 'new':
             zone, self.preview = self.preview, None
             if dist(start, self.world_at(event.x, event.y)) * self.scale >= 5 and zone is not None:
+                self.remember_edit()
                 self.zones.append(zone)
+                self.zone_sources.append(None)
                 self.point_sources.append([None] * len(zone.points))
                 self.selected = len(self.zones) - 1
                 self.update_zone_list()
@@ -747,6 +886,7 @@ class Viewer:
                 self.zones[self.selected] = original
                 self.status.configure(text='Vertex move canceled because it would cross or collapse an edge')
             elif zone != original:
+                self.remember_edit(before_drag=original)
                 self.set_dirty(True)
         self.schedule()
 
@@ -769,8 +909,43 @@ class Viewer:
             self.status.configure(text='Click closer to the middle of a polygon edge')
             return
         _, index, point = min(candidates)
+        self.remember_edit()
         self.zones[self.selected] = replace(zone, points=zone.points[:index] + (point,) + zone.points[index:])
         self.point_sources[self.selected].insert(index, None)
+        self.set_dirty(True)
+        self.schedule()
+
+    def delete_zone(self):
+        if self.selected is None or self.selected == 0 or self.drag is not None:
+            return
+        self.remember_edit()
+        index = self.selected
+        del self.zones[index]
+        del self.zone_sources[index]
+        del self.point_sources[index]
+        self.selected = min(index, len(self.zones) - 1)
+        self.update_zone_list()
+        self.set_dirty(True)
+
+    def remove_corner(self, pointer):
+        if self.selected is None or self.zones[self.selected].shape != 'polygon':
+            self.status.configure(text='Select a polygon in the Zones list, then click a corner')
+            return
+        zone = self.zones[self.selected]
+        index = min(range(len(zone.points)), key=lambda i: dist(zone.points[i], pointer))
+        if dist(zone.points[index], pointer) * self.scale > 10:
+            self.status.configure(text='Click closer to a polygon corner')
+            return
+        if len(zone.points) <= 3:
+            self.status.configure(text='A polygon needs at least three corners')
+            return
+        points = zone.points[:index] + zone.points[index + 1:]
+        if not simple_polygon(points):
+            self.status.configure(text='That corner cannot be removed without crossing or collapsing an edge')
+            return
+        self.remember_edit()
+        self.zones[self.selected] = replace(zone, points=points)
+        del self.point_sources[self.selected][index]
         self.set_dirty(True)
         self.schedule()
 

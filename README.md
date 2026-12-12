@@ -107,7 +107,7 @@ Install the desktop dependencies on Ubuntu and run the viewer from the package
 directory.
 
 ```bash
-sudo apt install python3-tk python3-numpy python3-yaml python3-ruamel.yaml
+sudo apt install python3-tk python3-numpy python3-yaml python3-ruamel.yaml python3-pil
 python3 scripts/keepout_mask_viewer.py /absolute/path/to/keepout.yaml
 ```
 
@@ -127,6 +127,12 @@ mode, dragging works in local meters and saves WGS84 latitude and longitude.
 When both coordinate pairs are present and the YAML supplies a geographic
 origin, the editor updates both pairs. It removes alternate coordinates on
 edited points when their reference is unavailable.
+
+An optional `background_map` overlays a north-up image beneath the zones.
+Set `map_image` to a path and specify two diagonal `reference_points`, each
+with zero-based image `x` and `y` and WGS84 `latitude` and `longitude`.
+Relative image paths are resolved from the YAML directory. An XY view needs
+a geographic `world_origin` to align the image.
 
 -----------------------
 

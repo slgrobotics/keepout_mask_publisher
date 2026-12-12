@@ -24,6 +24,14 @@ A robot exploring a yard needs to know where it may drive.
 Give this package the shape of the allowed area and it draws a boundary on a grid that Nav2
 can use to plan paths. For example, you can describe a test yard **using GPS coordinates** and keep the robot's planned paths inside it.
 
+You can assign *keepout* zones inside the *keepin* zone and Nav2's `keepout_filter` would avoid these zones [while planning routes](https://docs.nav2.org/rolling/tutorials/general_tutorials/navigation2_with_keepout_filter/navigation2_with_keepout_filter/).
+
+There are two ROS2 nodes that support this functionality:
+- `keepout_mask_publisher` loads a YAML file and publishes a keepout zones mask for Nav2 to consume
+- `boundary_distance_publisher` - loads a YAML file and publishes closest distance to the boundary and geometric return guidance
+
+Desktop tools help in editing the YAML file.
+
 ## Build and run
 
 On Ubuntu, install the Python dependencies for both ROS nodes and desktop tools
@@ -32,7 +40,8 @@ the ROS 2 Lyrical environment and the dependencies in `package.xml`.
 
 ```bash
 sudo apt update
-sudo apt install python3-tk python3-pil python3-pil.imagetk python3-yaml python3-numpy python3-ruamel.yaml python3-shapely
+sudo apt install python3-tk python3-pil python3-pil.imagetk \
+      python3-yaml python3-numpy python3-ruamel.yaml python3-shapely
 ```
 
 Build the package with ROS 2 Lyrical and run the mask publisher with Nav2's
@@ -88,7 +97,9 @@ keep_out_zones:
     radius_m: 1.5
 ```
 
-> **Tip:** see example configuration **using GPS coordinates** [here](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/config/keepout_test_patrol_world.yaml)
+> **Tip:** see:
+> - example configuration **using GPS coordinates** [here](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/config/keepout_test_patrol_world.yaml)
+> - Nav2 configuration [example](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/config/nav2_params.yaml)
 
 Provide one keep-in zone and zero or more keep-out zones. Every zone has a
 unique name and a description. Either kind can be a polygon with
@@ -159,14 +170,20 @@ is geometric guidance based solely on the keep-in perimeter.
 ## Desktop tools
 
 Both scripts run directly with Python 3 on a desktop and work without ROS.
-Use the Python dependencies installed above.
-
-Run the examples below from the `keepout_mask_publisher` package directory.
+They use the Python dependencies installed above.
 
 ### Desktop zone editor
 
+The Desktop zone editor helps assigning and editing keep-in zones by displaying the contents of the keepout_*.yaml file.
+
+<img width="1780" height="1177" alt="Desktop zone editor" src="https://github.com/user-attachments/assets/0d490ea0-9965-4d57-834f-51ddc397a4d4" />
+
 ```bash
-python3 scripts/keepout_mask_viewer.py /absolute/path/to/keepout.yaml
+python3 ~/robot_ws/src/keepout_mask_publisher/scripts/keepout_mask_viewer.py   ~/robot_ws/src/articubot_one/robots/dragger/config/keepout_test_patrol_world.yaml
+
+   or
+
+python3 ~/robot_ws/src/keepout_mask_publisher/scripts/keepout_mask_viewer.py /absolute/path/to/keepout.yaml
 ```
 
 Omit the path to reopen the most recently opened YAML or choose a file.
@@ -200,12 +217,20 @@ a geographic `world_origin` to align the image.
 
 ### Image anchor viewer
 
+For an outdoors operation it is important to anchor your map image (i.e. a screenshot of Google Maps) to geographic coordinates.
+Image anchor viewer allows you to do that.
+
+<img width="1434" height="844" alt="Image anchor viewer" src="https://github.com/user-attachments/assets/c31978db-8e11-45a6-9cb4-f50f2cfb852c" />
+
 Use `scripts/image_viewer.py` to assign latitude and longitude to specific
 pixels in the YAML's `background_map.map_image`.
 
 ```bash
-python3 scripts/image_viewer.py
-python3 scripts/image_viewer.py /absolute/path/to/keepout.yaml
+python3 ~/robot_ws/src/keepout_mask_publisher/scripts/image_viewer.py
+
+  or
+
+python3 ~/robot_ws/src/keepout_mask_publisher/scripts/image_viewer.py /absolute/path/to/keepout.yaml
 ```
 
 The first command opens Dragger's `keepout_test_patrol_world.yaml` in

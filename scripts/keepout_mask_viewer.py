@@ -17,6 +17,7 @@ Remove Corner deletes a polygon vertex. Delete Zone removes a keep-out zone.
 Undo or Ctrl+Z reverses edits made since opening or saving the file.
 Save and Save As use ruamel.yaml to retain the original YAML comments.
 Pillow displays a georeferenced image when the YAML specifies background_map.
+Magenta crosses mark the image reference pixels.
 On close, the viewer saves the window size, grid spacing, last opened YAML,
 and its map view in ~/.ros/keepout_mask_viewer.json.
 """
@@ -182,27 +183,27 @@ class BackgroundMap:
         self.image = image
         self.image_module = image_module
         (x0, y0, east0, north0), (x1, y1, east1, north1) = anchors
-        if x0 == x1 or y0 == y1 or east0 == east1 or north0 == north1:
-            raise ValueError('Background reference points must span both image and geographic axes')
-        self.x_per_meter = (x1 - x0) / (east1 - east0)
-        self.y_per_meter = (y1 - y0) / (north1 - north0)
-        self.pixel_offset = (
-            x0 + 0.5 - east0 * self.x_per_meter,
-            y0 + 0.5 - north0 * self.y_per_meter,
-        )
-        self.cos_yaw, self.sin_yaw = cos(heading), sin(heading)
+        # Image coordinates and the projected coordinates both use a downwards Y
+        # here. Complex multiplication applies one scale and a rotation.
+        image_delta = complex(x1 - x0, y1 - y0)
+        geographic_delta = complex(east1 - east0, north0 - north1)
+        if not image_delta or abs(geographic_delta) < 1e-6:
+            raise ValueError('Background reference points must be distinct in pixels and geography')
+        enu_to_pixel = image_delta / geographic_delta
+        self.pixel_offset = complex(x0 + 0.5, y0 + 0.5) - enu_to_pixel * complex(east0, -north0)
+        self.world_to_pixel = enu_to_pixel * complex(cos(heading), -sin(heading))
+        self.anchor_pixels = (complex(x0 + 0.5, y0 + 0.5), complex(x1 + 0.5, y1 + 0.5))
         self.cached_view = None
         self.cached_pixels = None
 
     def render(self, width, height, left, top, scale):
         viewport = width, height, left, top, scale
         if viewport != self.cached_view:
-            c, s = self.cos_yaw, self.sin_yaw
-            dx, dy = self.x_per_meter, self.y_per_meter
-            u, v = self.pixel_offset
+            step = self.world_to_pixel / scale
+            origin = self.pixel_offset + self.world_to_pixel * complex(left, -top)
             # Pillow samples from the output canvas into the source image.
-            affine = (dx * c / scale, dx * s / scale, u + dx * (c * left - s * top),
-                      dy * s / scale, -dy * c / scale, v + dy * (s * left + c * top))
+            affine = (step.real, -step.imag, origin.real,
+                      step.imag, step.real, origin.imag)
             image = self.image.transform(
                 (width, height), self.image_module.Transform.AFFINE, affine,
                 resample=self.image_module.Resampling.BILINEAR)
@@ -235,7 +236,7 @@ def load_background(path, config, mode):
         raise ValueError('A geographic world_origin is required for a background in XY mode.')
     references = raw['reference_points']
     if len(references) != 2:
-        raise ValueError('Provide two diagonal background reference points.')
+        raise ValueError('Provide exactly two background reference points.')
 
     with Image.open(image_path) as source:
         image = source.convert('RGBA')
@@ -567,7 +568,22 @@ class Viewer:
                                     font=('TkDefaultFont', 9, 'bold'))
         self.draw_handles()
         self.draw_compass(width, height)
+        self.draw_background_anchors()
         self.canvas.tag_raise('ruler')
+
+    def draw_background_anchors(self):
+        if self.background is None:
+            return
+        background = self.background
+        screen_direction = abs(background.world_to_pixel) / background.world_to_pixel
+        for pixel in background.anchor_pixels:
+            world = (pixel - background.pixel_offset) / background.world_to_pixel
+            x, y = self.canvas_at((world.real, -world.imag))
+            for axis in (screen_direction, screen_direction * 1j):
+                dx, dy = 9 * axis.real, 9 * axis.imag
+                self.canvas.create_line(x - dx, y - dy, x + dx, y + dy,
+                                        fill='#ff00ff', width=3, capstyle='round',
+                                        tags='background_anchor')
 
     def draw_compass(self, width, height):
         if self.heading is None or width < 180 or height < 170:

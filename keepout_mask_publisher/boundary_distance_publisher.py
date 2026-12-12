@@ -1,4 +1,4 @@
-"""Publish the robot's nearest distance to the configured keep-in boundary.
+"""Publish signed boundary distance and geometric return guidance.
 
 Build and source the ROS 2 workspace, then run alongside the robot's TF and,
 in GPS mode, robot_localization's /fromLL service.
@@ -6,17 +6,21 @@ in GPS mode, robot_localization's /fromLL service.
     ros2 run keepout_mask_publisher run_boundary_distance_publisher.py \
         --ros-args -p polygon_file:=/absolute/path/to/keepout.yaml
 
-Expect an unsigned distance in meters on /geofence/distance_to_boundary.
-The distance is measured from the base frame origin to the perimeter. GPS mode
-uses /fromLL coordinates and the matching robot pose from TF. XY mode uses
-the map frame directly. Set use_sim_time to match the robot's clock.
+Expect positive distances inside and negative distances outside in meters on
+/geofence/distance_to_boundary. Outside, vector_to_boundary gives the nearest
+point displacement in the map frame. return_goal is a map pose at least one
+meter inside when the zone has enough room. return_bearing gives the direction
+to that pose in degrees clockwise from north. GPS mode derives north using
+/fromLL. XY mode uses world_origin.heading_deg, with +Y north at zero heading.
+Set use_sim_time to match the robot's clock.
 """
 
 from contextlib import suppress
-from math import hypot, isfinite
+from math import atan2, cos, degrees, hypot, isfinite, radians, sin
 from pathlib import Path
 from time import monotonic
 
+from geometry_msgs.msg import Point, PoseStamped, Vector3Stamped
 from nav_msgs.msg import Odometry
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -24,30 +28,61 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from robot_localization.srv import FromLL
+from shapely.geometry import Point as GeometryPoint, Polygon
+from shapely.ops import nearest_points
 from std_msgs.msg import Float32
 from tf2_ros import Buffer, TransformException, TransformListener
 import yaml
 
-from keepout_mask_publisher.keepout_mask_publisher import read_zone
+from keepout_mask_publisher.keepout_mask_publisher import read_zone, transform_point
 
 
-def segment_distance(x, y, start, end):
-    ax, ay = start
-    dx, dy = end[0] - ax, end[1] - ay
-    length_squared = dx * dx + dy * dy
-    if length_squared == 0:
-        return hypot(x - ax, y - ay)
-    position = ((x - ax) * dx + (y - ay) * dy) / length_squared
-    position = max(0.0, min(1.0, position))
-    return hypot(x - (ax + position * dx), y - (ay + position * dy))
+RETURN_CLEARANCE_M = 1.0
 
 
-def boundary_distance(zone, points, x, y):
-    if zone.shape == 'circle':
-        cx, cy = points[0]
-        return abs(hypot(x - cx, y - cy) - zone.radius_m)
-    return min(segment_distance(x, y, start, end)
-               for start, end in zip(points, points[1:] + points[:1]))
+class BoundaryGeometry:
+    def __init__(self, zone, points):
+        self.circle = zone.shape == 'circle'
+        if self.circle:
+            self.center = points[0]
+            self.radius = zone.radius_m
+        else:
+            self.polygon = Polygon(points)
+            if not self.polygon.is_valid:
+                raise ValueError('The keep-in polygon is invalid')
+            self.perimeter = self.polygon.boundary
+            # An inward buffer handles concave vertices and multiple usable
+            # pockets without assuming that an edge normal points into free area.
+            self.inset = self.polygon.buffer(-RETURN_CLEARANCE_M, quad_segs=64)
+
+    def evaluate(self, x, y):
+        if self.circle:
+            cx, cy = self.center
+            length = hypot(x - cx, y - cy)
+            signed = self.radius - length
+            if signed >= 0:
+                return signed, None, None
+            ux, uy = (x - cx) / length, (y - cy) / length
+            nearest = cx + ux * self.radius, cy + uy * self.radius
+            inset_radius = self.radius - RETURN_CLEARANCE_M
+            goal = (cx + ux * inset_radius, cy + uy * inset_radius) if inset_radius >= 0 else None
+            return signed, nearest, goal
+
+        pose = GeometryPoint(x, y)
+        distance = self.perimeter.distance(pose)
+        if distance == 0 or self.polygon.covers(pose):
+            return distance, None, None
+        nearest = nearest_points(pose, self.perimeter)[1]
+        goal = None if self.inset.is_empty else nearest_points(pose, self.inset)[1]
+        return -distance, (nearest.x, nearest.y), None if goal is None else (goal.x, goal.y)
+
+
+def compass_bearing(dx, dy, north):
+    nx, ny = north
+    angle = atan2(dx * ny - dy * nx, dx * nx + dy * ny)
+    bearing = degrees(angle) % 360.0
+    # Float32 rounds values this close to 360 to the equivalent zero degrees.
+    return 0.0 if bearing >= 359.999985 else bearing
 
 
 class BoundaryDistancePublisher(Node):
@@ -72,7 +107,11 @@ class BoundaryDistancePublisher(Node):
             'gps_refresh_rate_hz', float(settings.get('update_rate_hz', 2.0))).value
         if not all(isfinite(value) and value > 0 for value in (rate, refresh)):
             raise ValueError('Publish and GPS refresh rates must be finite and positive')
-        self.elevation = float(config.get('world_origin', {}).get('elevation_m', 0.0))
+        world_origin = config.get('world_origin') or {}
+        self.elevation = float(world_origin.get('elevation_m', 0.0))
+        xy_heading = float(world_origin.get('heading_deg', 0.0)) if self.mode == 'xy' else 0.0
+        if not isfinite(xy_heading):
+            raise ValueError('heading_deg must be finite')
         if not isfinite(self.elevation):
             raise ValueError('elevation_m must be finite')
 
@@ -81,16 +120,29 @@ class BoundaryDistancePublisher(Node):
             f'base_frame={self.base_frame}, map_frame={self.map_frame}, '
             f'from_ll_frame={self.from_ll_frame or "from odometry/gps"}, '
             f'elevation_m={self.elevation}, publish_rate_hz={rate}, gps_refresh_rate_hz={refresh}, '
+            f'xy_heading_deg={xy_heading}, return_clearance_m={RETURN_CLEARANCE_M}, '
             f'use_sim_time={self.get_parameter("use_sim_time").value}'
         )
 
         self.tf = Buffer(node=self)
         self.tf_listener = TransformListener(self.tf, self)
         self.publisher = self.create_publisher(Float32, '/geofence/distance_to_boundary', 10)
+        self.vector_publisher = self.create_publisher(Vector3Stamped, '/geofence/vector_to_boundary', 10)
+        self.goal_publisher = self.create_publisher(PoseStamped, '/geofence/return_goal', 10)
+        self.bearing_publisher = self.create_publisher(Float32, '/geofence/return_bearing', 10)
         self.boundary = None
         if self.mode == 'xy':
-            self.boundary = self.map_frame, self.zone.points
+            heading = radians(xy_heading)
+            self.boundary = (
+                self.map_frame, BoundaryGeometry(self.zone, self.zone.points),
+                (sin(heading), cos(heading)),
+            )
         else:
+            latitude, longitude = self.zone.points[0]
+            # Project a short meridian segment with the boundary to obtain
+            # true north even when the GPS output frame is rotated.
+            self.north_step = -0.0001 if latitude > 89.9999 else 0.0001
+            self.gps_points = (*self.zone.points, (latitude + self.north_step, longitude))
             self.gps_frame = self.from_ll_frame
             self.pending = None
             self.gps_client = self.create_client(FromLL, '/fromLL')
@@ -126,7 +178,7 @@ class BoundaryDistancePublisher(Node):
         self.request_point(self.gps_frame, [])
 
     def request_point(self, frame, points):
-        latitude, longitude = self.zone.points[len(points)]
+        latitude, longitude = self.gps_points[len(points)]
         request = FromLL.Request()
         request.ll_point.latitude = latitude
         request.ll_point.longitude = longitude
@@ -144,30 +196,81 @@ class BoundaryDistancePublisher(Node):
             if not (isfinite(point.x) and isfinite(point.y)):
                 raise ValueError('/fromLL returned nonfinite coordinates')
             points.append((point.x, point.y))
-            if len(points) < len(self.zone.points):
+            if len(points) < len(self.gps_points):
                 self.request_point(frame, points)
                 return
-            if self.zone.shape == 'polygon' and len(set(points)) < 3:
-                raise ValueError('/fromLL returned a collapsed polygon')
+            geometry = BoundaryGeometry(self.zone, points[:-1])
+            north_sign = 1 if self.north_step > 0 else -1
+            north = tuple(north_sign * (b - a) for a, b in zip(points[0], points[-1]))
+            if hypot(*north) < 1e-6:
+                self.get_logger().warning('Could not resolve true north from /fromLL',
+                                          throttle_duration_sec=5)
+                north = None
         except (RuntimeError, ValueError) as exc:
             self.boundary = None
             self.get_logger().warning(f'Boundary projection failed: {exc}', throttle_duration_sec=5)
             return
-        self.boundary = frame, points
+        self.boundary = frame, geometry, north
 
     def publish_distance(self):
         if self.boundary is None:
             return
-        frame, points = self.boundary
+        frame, geometry, north = self.boundary
         try:
             transform = self.tf.lookup_transform(frame, self.base_frame, Time())
         except TransformException as exc:
             self.get_logger().warning(f'Waiting for the robot pose: {exc}', throttle_duration_sec=5)
             return
         position = transform.transform.translation
-        distance = boundary_distance(self.zone, points, position.x, position.y)
-        if isfinite(distance):
-            self.publisher.publish(Float32(data=distance))
+        if not (isfinite(position.x) and isfinite(position.y)):
+            return
+        distance, nearest, target = geometry.evaluate(position.x, position.y)
+        if not isfinite(distance):
+            return
+        self.publisher.publish(Float32(data=distance))
+        if nearest is None:
+            return
+
+        stamp = transform.header.stamp
+        if frame == self.map_frame:
+            map_position = Point(x=position.x, y=position.y)
+            map_nearest = Point(x=nearest[0], y=nearest[1])
+            map_target = Point(x=target[0], y=target[1]) if target is not None else None
+        else:
+            try:
+                to_map = self.tf.lookup_transform(self.map_frame, frame, Time.from_msg(stamp))
+            except TransformException as exc:
+                self.get_logger().warning(f'Waiting for the return guidance transform: {exc}',
+                                          throttle_duration_sec=5)
+                return
+            map_position = transform_point(Point(x=position.x, y=position.y), to_map)
+            map_nearest = transform_point(Point(x=nearest[0], y=nearest[1]), to_map)
+            map_target = (transform_point(Point(x=target[0], y=target[1]), to_map)
+                          if target is not None else None)
+
+        vector = Vector3Stamped()
+        vector.header.stamp = stamp
+        vector.header.frame_id = self.map_frame
+        vector.vector.x = map_nearest.x - map_position.x
+        vector.vector.y = map_nearest.y - map_position.y
+        self.vector_publisher.publish(vector)
+
+        if map_target is None:
+            self.get_logger().warning('The keep-in zone has no one-meter inset for a return goal',
+                                      throttle_duration_sec=5)
+            return
+
+        yaw = atan2(map_target.y - map_position.y, map_target.x - map_position.x)
+        goal = PoseStamped()
+        goal.header = vector.header
+        goal.pose.position = Point(x=map_target.x, y=map_target.y)
+        goal.pose.orientation.z = sin(yaw / 2)
+        goal.pose.orientation.w = cos(yaw / 2)
+        self.goal_publisher.publish(goal)
+
+        if north is not None:
+            bearing = compass_bearing(target[0] - position.x, target[1] - position.y, north)
+            self.bearing_publisher.publish(Float32(data=bearing))
 
 
 def main():

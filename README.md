@@ -10,6 +10,8 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 - [Build and run](#build-and-run)
 - [Polygon configuration](#polygon-configuration)
 - [Nav2 integration](#nav2-integration)
+- [Boundary distance publisher](#boundary-distance-publisher)
+  - [Published topics](#published-topics)
 - [Desktop tools](#desktop-tools)
   - [Desktop zone editor](#desktop-zone-editor)
   - [Image anchor viewer](#image-anchor-viewer)
@@ -24,7 +26,17 @@ can use to plan paths. For example, you can describe a test yard **using GPS coo
 
 ## Build and run
 
-Use ROS 2 Lyrical with Nav2's Vector Object Server. From the workspace root:
+On Ubuntu, install the Python dependencies for both ROS nodes and desktop tools
+with one command. ROS-specific Python modules and message packages come from
+the ROS 2 Lyrical environment and the dependencies in `package.xml`.
+
+```bash
+sudo apt update
+sudo apt install python3-tk python3-pil python3-pil.imagetk python3-yaml python3-numpy python3-ruamel.yaml python3-shapely
+```
+
+Build the package with ROS 2 Lyrical and run the mask publisher with Nav2's
+Vector Object Server.
 
 ```bash
 source /opt/ros/lyrical/setup.bash
@@ -103,22 +115,50 @@ Enable `nav2_costmap_2d::KeepoutFilter` in the global and local costmaps and use
 points both filters at `keepout_filter_mask`, where the publisher combines rasterized
 zones into a full occupancy grid.
 
+## Boundary distance publisher
+
+Run `boundary_distance_publisher` alongside the robot's localization stack.
+It measures the shortest horizontal distance from the robot's base-frame
+origin to the perimeter of `keep_in_zone`. It supports polygons and circles
+and uses the same XY or GPS coordinate mode as the mask publisher. The
+node can run independently of the mask publisher.
+
+After building and sourcing the workspace, run this example for Dragger
+in simulation. Set `use_sim_time` to match the robot's clock.
+
+```bash
+ros2 run keepout_mask_publisher run_boundary_distance_publisher.py --ros-args \
+  -p use_sim_time:=true \
+  -p polygon_file:="$HOME/robot_ws/src/articubot_one/robots/dragger/config/keepout_test_patrol_world.yaml"
+```
+
+The node needs TF for the robot pose. The default `base_frame` is
+`base_link` and the default `map_frame` is `map`. GPS mode also needs
+`/fromLL` and uses the frame from `odometry/gps` unless you set
+`from_ll_frame` explicitly. Set `publish_rate_hz` to change the default
+10 Hz output rate. In GPS mode, `gps_refresh_rate_hz` defaults to the
+YAML's `update_rate_hz`, or 2 Hz if omitted.
+
+### Published topics
+
+| Topic | ROS message type | Meaning |
+| --- | --- | --- |
+| `/geofence/distance_to_boundary` | `std_msgs/msg/Float32` | Signed distance in meters. Positive inside, zero on the perimeter, negative outside. |
+| `/geofence/vector_to_boundary` | `geometry_msgs/msg/Vector3Stamped` | Displacement in meters from the robot to the nearest point on the perimeter, expressed in `map_frame`. |
+| `/geofence/return_goal` | `geometry_msgs/msg/PoseStamped` | Pose at the closest point in the 1 m inward inset, expressed in `map_frame`. Its yaw faces from the robot toward the return point. |
+| `/geofence/return_bearing` | `std_msgs/msg/Float32` | Direction from the robot to the return goal in degrees clockwise from north. 0° is north and 90° is east. |
+
+The vector, goal, and bearing are published only while the signed distance
+is negative. The goal and bearing also require enough room for a 1 m inset.
+GPS mode derives true north by projecting a short line of constant longitude
+through `/fromLL`. In XY mode, `world_origin.heading_deg` sets the compass
+heading of the map's +Y axis, which points north by default. The return goal
+is geometric guidance based solely on the keep-in perimeter.
+
 ## Desktop tools
 
 Both scripts run directly with Python 3 on a desktop and work without ROS.
-On Ubuntu, install Tkinter, Pillow with its Tk adapter, and PyYAML:
-
-```bash
-sudo apt update
-sudo apt install python3-tk python3-pil python3-pil.imagetk python3-yaml
-```
-
-The zone editor also uses NumPy for drawing and ruamel.yaml for
-comment-preserving saves:
-
-```bash
-sudo apt install python3-numpy python3-ruamel.yaml
-```
+Use the Python dependencies installed above.
 
 Run the examples below from the `keepout_mask_publisher` package directory.
 

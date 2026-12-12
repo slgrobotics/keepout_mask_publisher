@@ -10,7 +10,9 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 - [Build and run](#build-and-run)
 - [Polygon configuration](#polygon-configuration)
 - [Nav2 integration](#nav2-integration)
-- [Desktop zone editor](#desktop-zone-editor)
+- [Desktop tools](#desktop-tools)
+  - [Desktop zone editor](#desktop-zone-editor)
+  - [Image anchor viewer](#image-anchor-viewer)
 
 -------------
 
@@ -101,15 +103,32 @@ Enable `nav2_costmap_2d::KeepoutFilter` in the global and local costmaps and use
 points both filters at `keepout_filter_mask`, where the publisher combines rasterized
 zones into a full occupancy grid.
 
-## Desktop zone editor
+## Desktop tools
 
-Install the desktop dependencies on Ubuntu and run the viewer from the package
-directory.
+Both scripts run directly with Python 3 on a desktop and work without ROS.
+On Ubuntu, install Tkinter, Pillow with its Tk adapter, and PyYAML:
 
 ```bash
-sudo apt install python3-tk python3-numpy python3-yaml python3-ruamel.yaml python3-pil
+sudo apt update
+sudo apt install python3-tk python3-pil python3-pil.imagetk python3-yaml
+```
+
+The zone editor also uses NumPy for drawing and ruamel.yaml for
+comment-preserving saves:
+
+```bash
+sudo apt install python3-numpy python3-ruamel.yaml
+```
+
+Run the examples below from the `keepout_mask_publisher` package directory.
+
+### Desktop zone editor
+
+```bash
 python3 scripts/keepout_mask_viewer.py /absolute/path/to/keepout.yaml
 ```
+
+Omit the path to reopen the most recently opened YAML or choose a file.
 
 Select a zone in the sidebar. The editing toolbar provides these controls.
 
@@ -120,6 +139,9 @@ Select a zone in the sidebar. The editing toolbar provides these controls.
 - **Add Square** and **Add Circle** create a keep-out zone. Drag from the center
   to set the square's half-width or the circle's radius.
 - **Opacity** sets the selected zone's danger level after you click **Apply**.
+- **Delete Zone** removes a selected keep-out zone. **Remove Corner** removes
+  a vertex from a polygon when the resulting polygon is still valid.
+- **Undo** or **Ctrl+Z** reverses edits made since the last open or save.
 
 Use **Save As** to try edits on a copy. **Save** writes back to the open YAML.
 Both retain comments and write edits in the configured coordinate mode. In GPS
@@ -134,6 +156,29 @@ with zero-based image `x` and `y` and WGS84 `latitude` and `longitude`. The
 viewer fits translation, rotation, and a uniform scale to the two points.
 Relative image paths are resolved from the YAML directory. An XY view needs
 a geographic `world_origin` to align the image.
+
+### Image anchor viewer
+
+Use `scripts/image_viewer.py` to assign latitude and longitude to specific
+pixels in the YAML's `background_map.map_image`.
+
+```bash
+python3 scripts/image_viewer.py
+python3 scripts/image_viewer.py /absolute/path/to/keepout.yaml
+```
+
+The first command opens Dragger's `keepout_test_patrol_world.yaml` in
+`~/robot_ws/src/articubot_one/robots/dragger/config/`. The viewer starts with
+the image fitted to the window. Hover to read the zero-based pixel
+coordinates in the bottom bar. Click a pixel, enter latitude and longitude
+in decimal degrees, and click **Add anchor**. Select an existing anchor from
+the list to update or remove it.
+
+Click **Copy YAML** and replace the `reference_points` block under
+`background_map` in the YAML. The image viewer leaves the source file
+untouched. It can collect multiple anchors. The zone editor's image alignment
+currently requires exactly two points, so choose the pair you want to use
+when pasting for that editor.
 
 -----------------------
 

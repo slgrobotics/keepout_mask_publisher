@@ -13,8 +13,8 @@ Grid menu to choose 1 m or 10 m cells. The thick lines mark coordinate zero.
 The rulers show distances in meters. The cursor also shows latitude and
 longitude when the map has a geographic reference. A compass appears when
 the YAML gives a world heading.
-On close, the viewer saves the window size, grid spacing, and last opened
-YAML path in ~/.ros/keepout_mask_viewer.json.
+On close, the viewer saves the window size, grid spacing, last opened YAML,
+and its map view in ~/.ros/keepout_mask_viewer.json.
 """
 
 import argparse
@@ -181,6 +181,8 @@ class Viewer:
         state = self.restore_state()
         saved_path = state.get('yaml_file')
         self.last_file = Path(saved_path) if isinstance(saved_path, str) and saved_path else None
+        self.saved_view_path = self.last_file
+        self.saved_view = state.get('map_view')
         root.geometry(self.restore_size(state.get('window_size')))
         root.minsize(650, 400)
         root.protocol('WM_DELETE_WINDOW', self.close)
@@ -262,6 +264,12 @@ class Viewer:
             'grid_spacing': self.grid_spacing.get(),
             'yaml_file': str(self.last_file) if self.last_file is not None else None,
         }
+        if self.zones and self.last_file is not None:
+            state['map_view'] = {
+                'coordinate_mode': self.mode,
+                'center': list(self.center),
+                'pixels_per_meter': self.scale,
+            }
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             self.state_file.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
@@ -291,7 +299,9 @@ class Viewer:
 
     def load(self, path):
         path = path.absolute()
-        self.mode, self.zones, self.to_gps, self.heading = load_zones(path)
+        mode, zones, to_gps, heading = load_zones(path)
+        reuse_view = bool(self.zones) and path == self.last_file and mode == self.mode
+        self.mode, self.zones, self.to_gps, self.heading = mode, zones, to_gps, heading
         self.last_file = path
         self.filename.configure(text=f'{path.name}  ·  {self.mode.upper()}')
         self.details.configure(state='normal')
@@ -306,7 +316,27 @@ class Viewer:
         self.details.configure(state='disabled')
         self.status.configure(text='Drag to pan  ·  Scroll to zoom  ·  Darker red means higher opacity')
         self.root.update_idletasks()
-        self.fit()
+        if reuse_view or self.restore_map_view(path):
+            self.schedule()
+        else:
+            self.fit()
+
+    def restore_map_view(self, path):
+        view = self.saved_view
+        if path != self.saved_view_path or not isinstance(view, dict):
+            return False
+        if view.get('coordinate_mode') != self.mode:
+            return False
+        try:
+            x, y = map(float, view['center'])
+            scale = float(view['pixels_per_meter'])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        if not all(isfinite(value) for value in (x, y, scale)) or scale <= 0:
+            return False
+        self.center = x, y
+        self.scale = scale
+        return True
 
     def fit(self):
         if not self.zones:
